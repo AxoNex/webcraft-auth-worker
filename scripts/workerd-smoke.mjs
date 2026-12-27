@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 
 // Run this against a Worker already listening under `wrangler dev --local`.
 // By default only paths rejected before the upstream fetch are exercised, so
-// this smoke test makes no outbound request. Set WORKERD_LIVE=1 to add one
-// unauthenticated GET that is relayed to the real Minecraft profile endpoint.
+// this smoke test makes no outbound request. Set WORKERD_LIVE=1 to add an
+// unauthenticated profile GET and a device-code request to the real endpoints.
 const base = process.env.WORKERD_URL ?? 'http://127.0.0.1:8791';
 const live = process.env.WORKERD_LIVE === '1';
 const route = '/v1/auth/login.microsoftonline.com/consumers/oauth2/v2.0/devicecode';
@@ -112,6 +112,34 @@ if (live) {
     assert.equal(response.headers.get('server'), null);
     const body = await response.json();
     assert.equal(body.path, '/minecraft/profile');
+  });
+
+  const clientId = 'c36a9fb6-4f2a-41ff-90bd-ae7cc92031eb';
+  await check('live device-code request', '/v1/auth/login.microsoftonline.com/consumers/oauth2/v2.0/devicecode', {
+    method: 'POST',
+    headers: {
+      Origin: allowed,
+      Accept: 'application/json',
+      'Content-Type': 'application/x-www-form-urlencoded',
+    },
+    body: new URLSearchParams({ client_id: clientId, scope: 'XboxLive.signin offline_access' }),
+  }, async response => {
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('access-control-allow-origin'), allowed);
+    assert.equal(response.headers.get('access-control-allow-credentials'), null);
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+    assert.match(response.headers.get('content-type') ?? '', /^application\/json\b/);
+    assert.equal(response.headers.get('vary'), 'Origin');
+    assert.equal(response.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(response.headers.get('referrer-policy'), 'no-referrer');
+    assert.equal(response.headers.get('set-cookie'), null);
+    assert.equal(response.headers.get('server'), null);
+    const body = await response.json();
+    assert.ok(typeof body.device_code === 'string' && body.device_code.length >= 20);
+    assert.ok(typeof body.user_code === 'string' && body.user_code.length > 0);
+    assert.ok(typeof body.verification_uri === 'string' && body.verification_uri.startsWith('https://'));
+    assert.ok(Number.isInteger(body.expires_in) && body.expires_in > 0);
+    assert.ok(Number.isInteger(body.interval) && body.interval > 0);
   });
 }
 

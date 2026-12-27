@@ -242,10 +242,12 @@ body-size cap. To additionally exercise one real outbound relay, set `WORKERD_LI
 WORKERD_LIVE=1 npm run test:workerd
 ```
 
-The live case sends an unauthenticated GET through local `workerd` to the fixed Minecraft profile
-endpoint and expects the upstream `401` JSON (`{"path":"/minecraft/profile"}`) with sanitized CORS
-and security headers. It sends no token or account data. It is not an OAuth sign-in or a test of
-the other seven routes.
+The live cases send two requests through local `workerd`: an unauthenticated GET to the fixed
+Minecraft profile endpoint, expecting upstream `401` JSON (`{"path":"/minecraft/profile"}`), and
+a device-code POST for the public client id used by WebCraft, expecting upstream `200` with a
+device code, user code, verification URI, expiry, and polling interval. The script checks only the
+response shape and sanitized CORS/security headers; it does not print or persist the codes. It
+sends no token or account data and does not complete an OAuth sign-in. The codes expire normally.
 
 Coverage includes:
 
@@ -287,11 +289,12 @@ Verified locally in this repository:
 - `wrangler deploy --dry-run` bundles `src/index.js` successfully with Wrangler `4.169.1` (about 13.7 KiB, 3.7 KiB gzip) and recognizes the three example `[vars]` bindings. This is bundle/config validation only: nothing was uploaded and no account was used.
 - `npm run test:workerd` passes against Wrangler `4.169.1` running locally on `workerd`: allowed preflight (`204`), disallowed origin (`403`), unknown fixed-route prefix (`404`), wrong method (`405`), forbidden preflight header (`403`), and oversized request (`413`) all matched the expected status and headers/error code. The default smoke script does not call an upstream service.
 - `WORKERD_LIVE=1 npm run test:workerd` passed once against that local server: an unauthenticated GET to the fixed `api.minecraftservices.com/minecraft/profile` route reached the real endpoint and relayed its `401` JSON (`path: /minecraft/profile`), with the expected allowed origin, `Vary: Origin`, `Cache-Control: no-store`, and no `Set-Cookie`, `Server`, or credentials grant.
+- The same opt-in live run also relayed a real device-code POST to `login.microsoftonline.com/consumers/oauth2/v2.0/devicecode` using WebCraft's public client id and the `XboxLive.signin offline_access` scope. Microsoft returned `200` JSON with the expected `device_code`, `user_code`, `verification_uri`, `expires_in`, and `interval` fields; the Worker kept the allowed origin, no-store, no-referrer/nosniff, and no `Set-Cookie`, `Server`, or credentials grant. No user completed sign-in, no token was requested, and the transient codes were neither printed nor stored by the smoke script.
 
 Not verified or not included here:
 
 - WebCraft's configured-gateway code paths are covered by local JavaScript/red-team tests in the main repository, but no live Worker deployment or browser end-to-end sign-in was run here;
-- the only live upstream request recorded here is the unauthenticated Minecraft profile GET described above; no authenticated OAuth/Xbox/Minecraft flow or player-certificate response was exercised, so other real response sizes, redirects, and header behavior are not measured;
+- the only live upstream requests recorded here are the unauthenticated Minecraft profile GET and the device-code initiation described above; no user signed in, no token was requested or redeemed, and no Xbox/Minecraft authenticated flow or player-certificate response was exercised, so other real response sizes, redirects, and header behavior are not measured;
 - no browser end-to-end test was run from either an `https://` page or a `file://` page;
 - deployment was not performed; local `workerd` behavior was checked only for the non-relaying cases listed above, not for an upstream request or the Cloudflare production runtime;
 - Cloudflare's runtime-specific limits and behavior (such as subrequest limits and CPU time) were not measured;
