@@ -224,6 +224,20 @@ bindings without deploying or requiring account credentials:
 wrangler deploy --dry-run --outdir ../_work/worker-dry-run
 ```
 
+The Worker can also be exercised under the real local `workerd` runtime without an account or
+an outbound request. Start the local server in one terminal, then run the smoke assertions in a
+second terminal:
+
+```sh
+npx wrangler dev --local --ip 127.0.0.1 --port 8791 --show-interactive-dev-session=false
+npm run test:workerd
+```
+
+Set `WORKERD_URL` if the local server uses another address. The smoke script exercises the
+example origin `https://example.com` and only cases that the Worker rejects or answers before
+calling upstream: CORS preflight, denied origin/header, fixed-route miss, wrong method, and the
+body-size cap. It does not test a relayed OAuth response.
+
 Coverage includes:
 
 - the eight-route table, exact path matching, similar prefixes, wrong host casing, encoded traversal and backslash dot-segment attempts;
@@ -262,13 +276,14 @@ Verified locally in this repository:
 - the full Node built-in test suite passes against the Worker module with a mocked `fetch` (no network);
 - syntax checks for the source files pass.
 - `wrangler deploy --dry-run` bundles `src/index.js` successfully with Wrangler `4.169.1` (about 13.7 KiB, 3.7 KiB gzip) and recognizes the three example `[vars]` bindings. This is bundle/config validation only: nothing was uploaded and no account was used.
+- `npm run test:workerd` passes against Wrangler `4.169.1` running locally on `workerd`: allowed preflight (`204`), disallowed origin (`403`), unknown fixed-route prefix (`404`), wrong method (`405`), forbidden preflight header (`403`), and oversized request (`413`) all matched the expected status and headers/error code. The smoke script does not call an upstream service.
 
 Not verified or not included here:
 
 - WebCraft's configured-gateway code paths are covered by local JavaScript/red-team tests in the main repository, but no live Worker deployment or browser end-to-end sign-in was run here;
 - no live request was made to Microsoft, Xbox, or Mojang endpoints, so real response sizes, redirects, and header behavior are not exercised;
 - no browser end-to-end test was run from either an `https://` page or a `file://` page;
-- deployment was not performed, and the Worker was not executed under Wrangler Dev or a local `workerd` runtime; only the dry-run bundle described above was checked;
+- deployment was not performed; local `workerd` behavior was checked only for the non-relaying cases listed above, not for an upstream request or the Cloudflare production runtime;
 - Cloudflare's runtime-specific limits and behavior (such as subrequest limits and CPU time) were not measured;
 - `player/certificates` and other live response bodies were not measured against the default `MAX_BODY_BYTES`.
 
