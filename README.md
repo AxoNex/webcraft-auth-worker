@@ -236,7 +236,16 @@ npm run test:workerd
 Set `WORKERD_URL` if the local server uses another address. The smoke script exercises the
 example origin `https://example.com` and only cases that the Worker rejects or answers before
 calling upstream: CORS preflight, denied origin/header, fixed-route miss, wrong method, and the
-body-size cap. It does not test a relayed OAuth response.
+body-size cap. To additionally exercise one real outbound relay, set `WORKERD_LIVE=1`:
+
+```sh
+WORKERD_LIVE=1 npm run test:workerd
+```
+
+The live case sends an unauthenticated GET through local `workerd` to the fixed Minecraft profile
+endpoint and expects the upstream `401` JSON (`{"path":"/minecraft/profile"}`) with sanitized CORS
+and security headers. It sends no token or account data. It is not an OAuth sign-in or a test of
+the other seven routes.
 
 Coverage includes:
 
@@ -276,12 +285,13 @@ Verified locally in this repository:
 - the full Node built-in test suite passes against the Worker module with a mocked `fetch` (no network);
 - syntax checks for the source files pass.
 - `wrangler deploy --dry-run` bundles `src/index.js` successfully with Wrangler `4.169.1` (about 13.7 KiB, 3.7 KiB gzip) and recognizes the three example `[vars]` bindings. This is bundle/config validation only: nothing was uploaded and no account was used.
-- `npm run test:workerd` passes against Wrangler `4.169.1` running locally on `workerd`: allowed preflight (`204`), disallowed origin (`403`), unknown fixed-route prefix (`404`), wrong method (`405`), forbidden preflight header (`403`), and oversized request (`413`) all matched the expected status and headers/error code. The smoke script does not call an upstream service.
+- `npm run test:workerd` passes against Wrangler `4.169.1` running locally on `workerd`: allowed preflight (`204`), disallowed origin (`403`), unknown fixed-route prefix (`404`), wrong method (`405`), forbidden preflight header (`403`), and oversized request (`413`) all matched the expected status and headers/error code. The default smoke script does not call an upstream service.
+- `WORKERD_LIVE=1 npm run test:workerd` passed once against that local server: an unauthenticated GET to the fixed `api.minecraftservices.com/minecraft/profile` route reached the real endpoint and relayed its `401` JSON (`path: /minecraft/profile`), with the expected allowed origin, `Vary: Origin`, `Cache-Control: no-store`, and no `Set-Cookie`, `Server`, or credentials grant.
 
 Not verified or not included here:
 
 - WebCraft's configured-gateway code paths are covered by local JavaScript/red-team tests in the main repository, but no live Worker deployment or browser end-to-end sign-in was run here;
-- no live request was made to Microsoft, Xbox, or Mojang endpoints, so real response sizes, redirects, and header behavior are not exercised;
+- the only live upstream request recorded here is the unauthenticated Minecraft profile GET described above; no authenticated OAuth/Xbox/Minecraft flow or player-certificate response was exercised, so other real response sizes, redirects, and header behavior are not measured;
 - no browser end-to-end test was run from either an `https://` page or a `file://` page;
 - deployment was not performed; local `workerd` behavior was checked only for the non-relaying cases listed above, not for an upstream request or the Cloudflare production runtime;
 - Cloudflare's runtime-specific limits and behavior (such as subrequest limits and CPU time) were not measured;

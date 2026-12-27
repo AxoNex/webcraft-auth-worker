@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 
 // Run this against a Worker already listening under `wrangler dev --local`.
-// Only paths rejected before the upstream fetch are exercised, so this smoke
-// test makes no outbound request to Microsoft or Xbox.
+// By default only paths rejected before the upstream fetch are exercised, so
+// this smoke test makes no outbound request. Set WORKERD_LIVE=1 to add one
+// unauthenticated GET that is relayed to the real Minecraft profile endpoint.
 const base = process.env.WORKERD_URL ?? 'http://127.0.0.1:8791';
+const live = process.env.WORKERD_LIVE === '1';
 const route = '/v1/auth/login.microsoftonline.com/consumers/oauth2/v2.0/devicecode';
 const allowed = 'https://example.com';
 const checks = [];
@@ -93,5 +95,24 @@ await check('oversized request rejected before upstream', route, {
   assert.equal(response.status, 413);
   assert.equal((await response.json()).error.code, 'payload_too_large');
 });
+
+if (live) {
+  await check('live unauthenticated profile request', '/v1/auth/api.minecraftservices.com/minecraft/profile', {
+    headers: { Origin: allowed },
+  }, async response => {
+    assert.equal(response.status, 401);
+    assert.equal(response.headers.get('access-control-allow-origin'), allowed);
+    assert.equal(response.headers.get('access-control-allow-credentials'), null);
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+    assert.equal(response.headers.get('content-type'), 'application/json');
+    assert.equal(response.headers.get('vary'), 'Origin');
+    assert.equal(response.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(response.headers.get('referrer-policy'), 'no-referrer');
+    assert.equal(response.headers.get('set-cookie'), null);
+    assert.equal(response.headers.get('server'), null);
+    const body = await response.json();
+    assert.equal(body.path, '/minecraft/profile');
+  });
+}
 
 for (const line of checks) console.log(line);
