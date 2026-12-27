@@ -217,6 +217,13 @@ node --test --test-isolation=none
 
 The suite mocks `globalThis.fetch`; it makes no real network requests and needs no credentials.
 
+If Wrangler is installed, a local bundle dry run checks the deployment entry point and example
+bindings without deploying or requiring account credentials:
+
+```sh
+wrangler deploy --dry-run --outdir ../_work/worker-dry-run
+```
+
 Coverage includes:
 
 - the eight-route table, exact path matching, similar prefixes, wrong host casing, encoded traversal and backslash dot-segment attempts;
@@ -254,13 +261,14 @@ Verified locally in this repository:
 
 - the full Node built-in test suite passes against the Worker module with a mocked `fetch` (no network);
 - syntax checks for the source files pass.
+- `wrangler deploy --dry-run` bundles `src/index.js` successfully with Wrangler `4.169.1` (about 13.7 KiB, 3.7 KiB gzip) and recognizes the three example `[vars]` bindings. This is bundle/config validation only: nothing was uploaded and no account was used.
 
 Not verified or not included here:
 
 - WebCraft's configured-gateway code paths are covered by local JavaScript/red-team tests in the main repository, but no live Worker deployment or browser end-to-end sign-in was run here;
 - no live request was made to Microsoft, Xbox, or Mojang endpoints, so real response sizes, redirects, and header behavior are not exercised;
 - no browser end-to-end test was run from either an `https://` page or a `file://` page;
-- deployment was not performed, the Worker was not run under Wrangler/workerd locally, and `wrangler.toml` was not validated by a Wrangler CLI (the CLI is not installed here);
+- deployment was not performed, and the Worker was not executed under Wrangler Dev or a local `workerd` runtime; only the dry-run bundle described above was checked;
 - Cloudflare's runtime-specific limits and behavior (such as subrequest limits and CPU time) were not measured;
 - `player/certificates` and other live response bodies were not measured against the default `MAX_BODY_BYTES`.
 
