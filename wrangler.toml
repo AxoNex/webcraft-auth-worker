@@ -1,0 +1,27 @@
+# Example Wrangler configuration for webcraft-auth-proxy.
+# Replace the placeholder values with your own before running `wrangler deploy`.
+# There are no secrets or account identifiers in this file.
+
+name = "webcraft-auth-proxy"
+main = "src/index.js"
+compatibility_date = "2026-01-01"
+workers_dev = true
+
+[vars]
+# Comma-separated, exact Origin values allowed to call this Worker from browsers.
+# Replace "https://example.com" with your WebCraft site origin, for example
+# "https://your-site.example". Append ", null" only if you deliberately want
+# to allow file:// (Origin: null) clients. Never use "*".
+ALLOWED_ORIGINS = "https://example.com"
+
+# Optional. Default 12000. Values above 30000 are clamped to 30000.
+UPSTREAM_TIMEOUT_MS = "12000"
+
+# Optional. Default 16384, applied to each of the request and response bodies.
+# "0" disables the cap (unbounded in-memory buffering; not recommended).
+MAX_BODY_BYTES = "16384"
+
+# The proxy itself writes no logs. Keep Workers Logs / trace collection off:
+# requests carry bearer tokens and OAuth payloads.
+[observability]
+enabled = false

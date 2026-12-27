@@ -1,0 +1,293 @@
+# WebCraft Auth Proxy
+
+A small, dependency-free Cloudflare Worker that relays a fixed set of browser authentication requests for WebCraft. Microsoft, Xbox, and Minecraft authentication endpoints do not send CORS headers, so a browser page cannot call them directly. This Worker adds CORS responses for explicitly allowed origins while forwarding only to eight hard-coded HTTPS endpoints.
+
+It is **not** a general-purpose proxy: there is no arbitrary URL forwarding, no open redirect, no cookie forwarding, no redirect following, no logging, no telemetry, no storage, and no third-party runtime dependency.
+
+## Threat model and privacy
+
+**The Worker handles live credentials.** To relay requests it terminates TLS and can see:
+
+- request paths and query strings;
+- `Authorization` headers such as `Bearer` Minecraft tokens and Xbox/XSTS tokens;
+- request bodies such as Microsoft OAuth access/refresh tokens and device codes, Xbox tokens, and Minecraft session-join payloads;
+- response bodies such as new access/refresh tokens and player certificates.
+
+Deploy this Worker only where you trust the operator and the Cloudflare account. Never use a public or third-party deployment of this code for your account tokens. The Worker source writes no logs and contains no telemetry or analytics, but the hosting platform still processes the traffic. Keep Workers Logs, Tail Workers, Logpush, tracing, and any other request/body capture **disabled**. Also check any dashboard, WAF, or proxy features you add: request-content logging would defeat this design.
+
+`ALLOWED_ORIGINS` is a browser CORS boundary, not authentication. Like any CORS proxy, this endpoint is callable by non-browser clients that simply omit the `Origin` header (see [CORS behavior](#cors-behavior)); the Worker holds no secret and the eight upstream endpoints are public. Others can use your deployment's quota to obtain CORS headers for those same public endpoints. This Worker does not replace upstream authentication. If quota abuse matters, add rate limiting at the Cloudflare edge, without request-body logging.
+
+The Worker does not verify the semantics of upstream JSON and does not protect against a malicious upstream or a compromised Cloudflare account. It buffers each allowed request or response body up to `MAX_BODY_BYTES` (default 16 KiB) in memory.
+
+No credentials belong in this repository. `ALLOWED_ORIGINS` is not a secret. Keep local `.dev.vars` files and `.wrangler/` state out of git (they are ignored).
+
+## Repository layout
+
+```text
+src/policy.js       route table, header allowlist, origin parsing, numeric limits
+src/index.js        Worker fetch handler: CORS, validation, relay, sanitization
+test/policy.test.js policy unit tests
+test/worker.test.js Worker contract tests using a mocked global fetch
+wrangler.toml       example deployment configuration (placeholders only)
+package.json        type: module, test scripts, no dependencies
+LICENSE             MIT
+```
+
+## Route contract
+
+The public URL format is:
+
+```text
+<worker-origin>/v1/auth/<upstream-host>/<exact-upstream-path>[?<raw-query>]
+```
+
+`<upstream-host>` and `<exact-upstream-path>` must match one of the rows below exactly (case-sensitive, no trailing slash, no extra segments). The query string is copied verbatim from the request URL and never changes the destination. The upstream URL is always `https://` followed by the fixed host and path from the table, plus the raw query.
+
+| Method | Worker path (after `/v1/auth/`) | Fixed upstream URL | Used for |
+| --- | --- | --- | --- |
+| `POST` | `login.microsoftonline.com/consumers/oauth2/v2.0/devicecode` | `https://login.microsoftonline.com/consumers/oauth2/v2.0/devicecode` | Start Microsoft device-code sign-in |
+| `POST` | `login.microsoftonline.com/consumers/oauth2/v2.0/token` | `https://login.microsoftonline.com/consumers/oauth2/v2.0/token` | Device-code polling and refresh-token exchange |
+| `POST` | `user.auth.xboxlive.com/user/authenticate` | `https://user.auth.xboxlive.com/user/authenticate` | Xbox Live user authentication (XBL) |
+| `POST` | `xsts.auth.xboxlive.com/xsts/authorize` | `https://xsts.auth.xboxlive.com/xsts/authorize` | Xbox XSTS authorization |
+| `POST` | `api.minecraftservices.com/authentication/login_with_xbox` | `https://api.minecraftservices.com/authentication/login_with_xbox` | Exchange Xbox tokens for a Minecraft access token |
+| `GET` | `api.minecraftservices.com/minecraft/profile` | `https://api.minecraftservices.com/minecraft/profile` | Read the Minecraft profile |
+| `POST` | `api.minecraftservices.com/player/certificates` | `https://api.minecraftservices.com/player/certificates` | Fetch player certificates |
+| `POST` | `sessionserver.mojang.com/session/minecraft/join` | `https://sessionserver.mojang.com/session/minecraft/join` | Join a multiplayer server session |
+
+These eight endpoints are exactly the ones used by WebCraft's browser auth vault (`minecraft-web-auth-vault.js`) for its direct authentication chain: device code, token polling/refresh, XBL, XSTS, Minecraft login, profile, certificates, and session join. No additional direct-auth endpoints were found in that file during the audit. Its calls send `Accept`, `Content-Type`, and (after login) `Authorization`; it does not currently send `X-XBL-Contract-Version`, but the Worker forwards that header for future compatibility.
+
+### Method and path handling
+
+- An allowed route with a different method returns `405 method_not_allowed` with an `Allow: OPTIONS, <route-method>` header. `HEAD` is not an allowed method; a `HEAD` request to an allowed route returns `405` with an empty body. Every response to a `HEAD` request is bodyless, including `404`, `403`, `503`, and `500` error responses; headers such as `Allow` and the CORS/security headers are preserved.
+- `OPTIONS` is handled as CORS preflight (see below).
+- Every other path, including similar prefixes, extra segments, trailing slashes, wrong host casing, and encoded/raw traversal attempts, returns `404 not_found`. The pathname is matched after URL normalization, so dot segments either resolve to an unknown path (404) or to the same fixed route, which still can only reach that route's fixed upstream.
+- `GET /minecraft/profile` never reads or forwards a request body. For `POST` routes, the request body is forwarded byte-for-byte, including binary data; an empty body is allowed. Request bodies above `MAX_BODY_BYTES` return `413 payload_too_large`.
+
+### Forwarded request headers
+
+Only these four client headers are considered; missing ones are omitted:
+
+| Header | Notes |
+| --- | --- |
+| `Accept` | Forwarded verbatim when present |
+| `Authorization` | Forwarded verbatim when present (for example `Bearer <minecraft-token>`) |
+| `Content-Type` | Required by some upstream calls; forwarded verbatim when present |
+| `X-XBL-Contract-Version` | Forwarded when present; not required by the current WebCraft calls |
+
+Everything else is dropped, including `Cookie`, `Origin`, `Referer`, `Host`, `X-Forwarded-*`, `X-Real-IP`, `Forwarded`, `Sec-Fetch-*`, `User-Agent`, and any custom header. `Content-Length` is not copied; the request body is relayed as a byte array and the runtime decides how to frame it. No default headers are added.
+
+The Worker never sends credentials to upstream and never uses an upstream-set cookie.
+
+### Response handling
+
+- Upstream `3xx` responses (300–399) and opaque redirects are never relayed or followed. The upstream fetch uses `redirect: 'manual'`, and any redirect becomes `502 upstream_redirect`.
+- Upstream non-2xx responses other than redirects (for example OAuth `400`/`401`/`429` or upstream `5xx`) are relayed with their status and body so the client can handle errors such as `authorization_pending`. Their headers are still sanitized. Upstream error bodies are generated by Microsoft/Xbox/Mojang, not by this Worker; do not log them.
+- `204` and `205` upstream responses are returned with an empty body.
+- Response headers are rebuilt from scratch. Only `Content-Type` is copied from a non-empty upstream response. `Set-Cookie`, `Server`, `Location`, upstream CORS headers, `Cache-Control`, and every other upstream header are discarded.
+- Every response produced by the Worker (success, error, preflight, or relayed upstream response) carries:
+
+  ```text
+  Cache-Control: no-store
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: no-referrer
+  Vary: Origin
+  ```
+
+  `Access-Control-Allow-Origin` is added only when the request's `Origin` exactly matches an entry in `ALLOWED_ORIGINS`. `Access-Control-Allow-Credentials` is never sent. `Access-Control-Expose-Headers` is not needed because only the CORS-safelisted `Content-Type` is exposed.
+
+### Error format
+
+Worker-generated errors are JSON with static messages and a fixed shape:
+
+```json
+{ "error": { "code": "origin_not_allowed", "message": "Origin is not allowed." } }
+```
+
+No error message echoes a token, a request body, an exception string, a stack trace, or an upstream header. The codes are:
+
+| Status | `error.code` | Meaning |
+| --- | --- | --- |
+| `400` | `invalid_request_body` | The request body stream could not be read |
+| `403` | `origin_not_allowed` | `Origin` is present but not in `ALLOWED_ORIGINS` |
+| `403` | `header_not_allowed` | A preflight requested a header outside the four-header allowlist |
+| `404` | `not_found` | Pathname is not exactly one of the eight routes |
+| `405` | `method_not_allowed` | Method is not the route's method or `OPTIONS`; `Allow` is set |
+| `413` | `payload_too_large` | Request `Content-Length` or streamed request body exceeds `MAX_BODY_BYTES` |
+| `500` | `internal_error` | Unexpected internal failure |
+| `502` | `upstream_unreachable` | Upstream fetch rejected or its response body could not be read |
+| `502` | `upstream_redirect` | Upstream answered with a redirect |
+| `502` | `upstream_bad_response` | Upstream status was not in the 200–599 range |
+| `502` | `upstream_response_too_large` | Upstream response body exceeds `MAX_BODY_BYTES` |
+| `503` | `proxy_not_configured` | `ALLOWED_ORIGINS` is missing, empty, wildcarded, or malformed |
+| `504` | `upstream_timeout` | `UPSTREAM_TIMEOUT_MS` elapsed before the upstream body was fully read |
+
+## CORS behavior
+
+- **Allowed origin:** the request's `Origin` header is compared as an exact string with entries parsed from `ALLOWED_ORIGINS`. On a match, every response, including errors and preflights, carries `Access-Control-Allow-Origin: <that exact origin>` and `Vary: Origin`. Wildcards are never emitted.
+- **Disallowed origin:** a request to a known route that carries any other `Origin` value returns `403 origin_not_allowed` without `Access-Control-Allow-Origin`. It never reaches upstream and the Worker does no work beyond the allowlist check.
+- **Preflight:** an `OPTIONS` request with an allowed `Origin` returns `204` with an empty body and:
+  - `Access-Control-Allow-Methods: <the route's method>` (never a list and never `*`);
+  - `Access-Control-Allow-Headers: Accept, Authorization, Content-Type, X-XBL-Contract-Version`;
+  - `Access-Control-Max-Age: 600`;
+  - `Allow: OPTIONS, <the route's method>`.
+
+  If `Access-Control-Request-Method` is present and is not the route's method, the preflight returns `405 method_not_allowed` with `Allow`. If `Access-Control-Request-Headers` is present, every requested header name must be in the four-header allowlist (comparison is case-insensitive); otherwise the preflight returns `403 header_not_allowed` and does not grant CORS. `OPTIONS` without an `Origin` header returns `204` with `Allow` but no CORS grant.
+- **No `Origin` header:** the request is treated as a non-browser call and processed normally, with no `Access-Control-Allow-Origin` header. This is intentional: `curl`, tests, and native clients do not send `Origin`. It is also why CORS is not access control.
+- **Spoofed headers do not matter:** only the `Origin` header is consulted. `Host`, `X-Forwarded-Host`, `X-Forwarded-Origin`, `X-Forwarded-For`, `Referer`, `Sec-Fetch-Site`, and similar headers cannot make a request trusted, and none of them are forwarded.
+- `ALLOWED_ORIGINS` parsing is fail-closed. The value is comma-separated; entries are trimmed and empty entries are dropped. Every entry must be an exact `http://` or `https://` origin in the form browsers serialize (`scheme://host[:port]`, lowercase scheme and host, no default port, no trailing slash, path, query, fragment, or userinfo), or the literal string `null`. If **any** entry is invalid or contains `*`, or if the list is missing/empty, the whole configuration is rejected and every request returns `503 proxy_not_configured` without CORS headers.
+
+### `null` origins (`file://`)
+
+WebCraft can be opened as a single offline HTML file from `file://`, where the browser sends `Origin: null`. The Worker allows `null` only when it is explicitly listed in `ALLOWED_ORIGINS`, for example:
+
+```text
+ALLOWED_ORIGINS=https://example.com, null
+```
+
+With that configuration the Worker replies `Access-Control-Allow-Origin: null` for `Origin: null`. Be aware that `null` is shared by **all** opaque origins: every `file://` document on the machine (including a malicious downloaded HTML file), sandboxed iframes, and some redirect/privacy contexts also send `Origin: null`. Adding `null` therefore lets any such local document use your Worker. Add it only if you need offline HTML sign-in and accept that tradeoff; otherwise serve WebCraft from an `https://` origin and do not include `null`. Omitting `null` makes `Origin: null` requests receive `403 origin_not_allowed`, so browser sign-in from `file://` fails CORS while the Worker itself remains callable without an `Origin` header.
+
+Preflight cache is up to 10 minutes (`Access-Control-Max-Age: 600`); allowlist changes can take that long to affect a browser that already cached a preflight.
+
+## Configuration
+
+Configured through Worker environment variables (via `wrangler.toml` `[vars]` or the Cloudflare dashboard). No KV, D1, R2, Durable Objects, service bindings, or secrets are required.
+
+| Variable | Required | Default | Meaning |
+| --- | --- | --- | --- |
+| `ALLOWED_ORIGINS` | Yes | none | Comma-separated exact origins allowed in `Access-Control-Allow-Origin`; literal `null` is allowed explicitly. Missing, empty, wildcarded, or malformed values disable the Worker with `503`. |
+| `UPSTREAM_TIMEOUT_MS` | No | `12000` | Time limit for the upstream exchange, including reading the full upstream response body. Positive integers only; invalid or non-positive values fall back to `12000`; values above `30000` are clamped to `30000`. |
+| `MAX_BODY_BYTES` | No | `16384` | Byte cap applied separately to the request body and the upstream response body. Non-negative integers only; invalid values fall back to `16384`. `0` disables the cap (unbounded buffering; not recommended). |
+
+`UPSTREAM_TIMEOUT_MS` starts just before the upstream fetch and is cleared when the response is complete or fails. The timer aborts the upstream `AbortSignal`, which also stops body reads; a client disconnect (`request.signal`) aborts the upstream request as well. A request body that is still being read is not covered by the upstream timeout.
+
+The Worker performs at most one buffered copy of the request body and one of the upstream response body. With defaults, a single request buffers at most 32 KiB across both directions, on top of runtime overhead. Response status codes and all non-`Content-Type` headers from upstream are not buffered or relayed.
+
+## Calling from WebCraft
+
+Only the direct-auth fetch target should change. Keep WebCraft's existing `ALLOWED_DIRECT_URLS` exact-match validation of the original upstream URL, then send the request to the Worker path that corresponds to that URL:
+
+```js
+const AUTH_PROXY_ORIGIN = 'https://<your-worker>.<your-subdomain>.workers.dev';
+
+// upstreamUrl is one of the eight exact ALLOWED_DIRECT_URLS entries and has
+// already passed WebCraft's allowlist check before this function is called.
+function proxiedDirectAuthFetch(upstreamUrl, options) {
+  const hashless = upstreamUrl.split('#')[0];
+  const parsed = new URL(hashless);
+  const target = `${AUTH_PROXY_ORIGIN}/v1/auth/${parsed.host}${hashless.slice(parsed.origin.length)}`;
+  return fetch(target, {
+    method: options.method || 'GET',
+    mode: 'cors',
+    credentials: 'omit',
+    redirect: 'error',
+    referrerPolicy: 'no-referrer',
+    cache: 'no-store',
+    headers: options.headers,
+    body: options.body,
+    signal: options.signal,
+  });
+}
+```
+
+Call shapes then look like this (the `client_id` is a public OAuth application id, not a secret):
+
+```js
+const res = await fetch(
+  `${AUTH_PROXY_ORIGIN}/v1/auth/login.microsoftonline.com/consumers/oauth2/v2.0/devicecode`,
+  {
+    method: 'POST',
+    mode: 'cors',
+    credentials: 'omit',
+    cache: 'no-store',
+    headers: {
+      Accept: 'application/json',
+      'Content-Type': 'application/x-www-form-urlencoded',
+    },
+    body: new URLSearchParams({
+      client_id: '<public-client-id>',
+      scope: 'XboxLive.signin offline_access',
+    }),
+  },
+);
+```
+
+The eight existing call sites map one-to-one to the [route table](#route-contract): keep each upstream method, path, headers, and body unchanged; only the origin becomes `<worker-origin>/v1/auth/<upstream-host>`.
+
+Integration notes:
+
+- Do not set `Origin`, `Referer`, or `Cookie` manually; the browser sets `Origin` (and a forbidden header would be ignored or rejected by the browser anyway).
+- Use `mode: 'cors'` and `credentials: 'omit'`. The Worker sends no `Access-Control-Allow-Credentials`; `credentials: 'include'` or `'same-origin'` behavior is not supported for cross-origin calls.
+- Only the four allowlisted request headers are forwarded. Do not add custom headers to these calls: the preflight rejects any additional `Access-Control-Request-Headers` value with `403`, and actual requests would simply drop extra headers.
+- Keep the client's `redirect: 'error'`. The Worker uses `redirect: 'manual'` upstream and turns any `3xx` into `502 upstream_redirect`, so redirects never reach the browser as redirects.
+- Upstream OAuth error responses (non-`3xx`) keep their status and JSON body, so existing device-code polling logic for `authorization_pending` / `slow_down` / `expired_token` can keep working unchanged.
+- `player/certificates` is the largest expected response. The default 16 KiB cap was chosen from the task requirements and is covered by tests, but live response sizes were not measured; if a legitimate response is larger, raise `MAX_BODY_BYTES` (for example to `32768`) and redeploy. The same applies to any other route that grows past the cap.
+- From `file://`, the browser sends `Origin: null`; include the literal `null` in `ALLOWED_ORIGINS` only under the tradeoff described above. A page served from a normal `https://` origin does not need it.
+- Paths must stay exact. Do not add a trailing slash, and do not URL-encode path separators.
+
+## Local testing
+
+Requirements: Node.js 20 or newer (tested on Node v26.7.0). There are no dependencies, so no install step is needed.
+
+```sh
+npm test
+# or
+node --test
+```
+
+Some restricted sandboxes forbid the child-process spawning that Node's default test-file isolation uses. In such an environment, run the same suite in one process:
+
+```sh
+node --test --test-isolation=none
+```
+
+The suite mocks `globalThis.fetch`; it makes no real network requests and needs no credentials.
+
+Coverage includes:
+
+- the eight-route table, exact path matching, similar prefixes, wrong host casing, encoded traversal and backslash dot-segment attempts;
+- every allowed route: fixed HTTPS upstream URL, method, forwarded header set, body bytes, `redirect: 'manual'`, and an `AbortSignal`;
+- raw query preservation (encoding, `+`, duplicates, bare `?`) without changing the destination;
+- CORS: allowed origins echoed exactly, disallowed origins, spoofed trust headers, preflight method/header checks, wildcard and malformed allowlists failing closed, missing `Origin`, and explicit `null` origin allowed only when configured;
+- request body limits: exact limit, streaming overflow, predeclared `Content-Length`, understated `Content-Length`, unreadable body stream, default 16 KiB, and `0` disabling the cap;
+- upstream response handling: redirect statuses 300–308 and opaque redirects, network failures, timeouts including body-read stalls, oversized bodies (declared and streamed), non-2xx relay, and header stripping (`Set-Cookie`, `Location`, `Server`, upstream CORS headers, cache headers);
+- timeout configuration and clamping, timer cleanup on success/timeout/client abort, client abort propagating upstream, and no console output;
+- `HEAD` requests: `405` on allowed routes, bodyless error responses (`404`, `403`, `503`) with their headers preserved, and no upstream call.
+
+## Deployment (done by you, not by this repository)
+
+This repository was delivered without being deployed. No Cloudflare account, credentials, or remote resources were used. To deploy it yourself:
+
+1. Review `wrangler.toml`. Replace the placeholder values with your own:
+   - `name`: any Worker name you like;
+   - `compatibility_date`: keep a date supported by your Wrangler version;
+   - `[vars] ALLOWED_ORIGINS`: replace `https://example.com` with your exact WebCraft site origin. Add `, null` only if you deliberately want `file://` support. Never use `*`.
+2. Confirm logging stays off. The example sets `[observability] enabled = false`. Do not enable Workers Logs, Tail Workers, Logpush, or tracing for this Worker, and do not add logging middleware. If your Wrangler version does not recognize the `[observability]` table, remove that table and make sure the setting stays disabled in the Cloudflare dashboard. Cloudflare's own edge-level request metadata is outside this Worker's control.
+3. Log in with your own Cloudflare credentials and deploy with Wrangler, installed however you prefer (it is intentionally not a dependency of this repository):
+
+   ```sh
+   npx wrangler deploy
+   ```
+
+   For local development with Wrangler you can put local-only values in `.dev.vars` (ignored by git), for example `ALLOWED_ORIGINS=https://example.com`; never commit that file.
+4. Verify the deployed URL with your own checks, for example a request with your allowed origin and a request with a disallowed origin. The Worker intentionally answers non-browser requests without an `Origin` header.
+
+`.wrangler/`, `.dev.vars`, `node_modules/`, and `coverage/` are gitignored. No account id, real domain, route pattern, or secret is present in `wrangler.toml`.
+
+## Verification status and limitations
+
+Verified locally in this repository:
+
+- the full Node built-in test suite passes against the Worker module with a mocked `fetch` (no network);
+- syntax checks for the source files pass.
+
+Not verified or not included here:
+
+- no live request was made to Microsoft, Xbox, or Mojang endpoints, so real response sizes, redirects, and header behavior are not exercised;
+- no browser end-to-end test was run from either an `https://` page or a `file://` page;
+- deployment was not performed, the Worker was not run under Wrangler/workerd locally, and `wrangler.toml` was not validated by a Wrangler CLI (the CLI is not installed here);
+- Cloudflare's runtime-specific limits and behavior (such as subrequest limits and CPU time) were not measured;
+- `player/certificates` and other live response bodies were not measured against the default `MAX_BODY_BYTES`.
+
+## License
+
+MIT. See `LICENSE`.

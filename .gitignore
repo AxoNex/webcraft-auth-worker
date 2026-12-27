@@ -1,0 +1,10 @@
+# Wrangler local state and local-only variables
+.wrangler/
+.dev.vars
+.dev.vars.*
+
+# Dependencies
+node_modules/
+
+# Test coverage output
+coverage/
