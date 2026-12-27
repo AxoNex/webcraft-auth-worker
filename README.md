@@ -54,7 +54,7 @@ The public URL format is:
 | `POST` | `api.minecraftservices.com/player/certificates` | `https://api.minecraftservices.com/player/certificates` | Fetch player certificates |
 | `POST` | `sessionserver.mojang.com/session/minecraft/join` | `https://sessionserver.mojang.com/session/minecraft/join` | Join a multiplayer server session |
 
-These eight endpoints are exactly the ones used by WebCraft's browser auth vault (`minecraft-web-auth-vault.js`) for its direct authentication chain: device code, token polling/refresh, XBL, XSTS, Minecraft login, profile, certificates, and session join. No additional direct-auth endpoints were found in that file during the audit. Its calls send `Accept`, `Content-Type`, and (after login) `Authorization`; it does not currently send `X-XBL-Contract-Version`, but the Worker forwards that header for future compatibility.
+These eight endpoints are exactly the ones used by WebCraft's browser auth vault (`minecraft-web-auth-vault.js`) for device-code sign-in, token polling/refresh, XBL, XSTS, Minecraft login, profile, certificates, and session join. WebCraft sends these calls through its configured authentication gateway; the Worker is one such gateway. The calls send `Accept`, `Content-Type`, and (after login) `Authorization`. The Worker also forwards `X-XBL-Contract-Version` for compatibility.
 
 ### Method and path handling
 
@@ -164,54 +164,29 @@ The Worker performs at most one buffered copy of the request body and one of the
 
 ## Calling from WebCraft
 
-Only the direct-auth fetch target should change. Keep WebCraft's existing `ALLOWED_DIRECT_URLS` exact-match validation of the original upstream URL, then send the request to the Worker path that corresponds to that URL:
+No source edit is required. WebCraft's browser auth vault already sends every allowlisted Microsoft/Xbox/Minecraft request to the configured gateway. It validates the original upstream URL first, then appends the fixed suffix `/v1/auth/<upstream-host><upstream-path-and-query>`. There is no direct-upstream or third-party carrier fallback; without a valid gateway configuration, sign-in reports that the authentication gateway is not configured.
 
-```js
-const AUTH_PROXY_ORIGIN = 'https://<your-worker>.<your-subdomain>.workers.dev';
+Set the gateway base in `webcraft-version.json` before staging or packaging the WebCraft site:
 
-// upstreamUrl is one of the eight exact ALLOWED_DIRECT_URLS entries and has
-// already passed WebCraft's allowlist check before this function is called.
-function proxiedDirectAuthFetch(upstreamUrl, options) {
-  const hashless = upstreamUrl.split('#')[0];
-  const parsed = new URL(hashless);
-  const target = `${AUTH_PROXY_ORIGIN}/v1/auth/${parsed.host}${hashless.slice(parsed.origin.length)}`;
-  return fetch(target, {
-    method: options.method || 'GET',
-    mode: 'cors',
-    credentials: 'omit',
-    redirect: 'error',
-    referrerPolicy: 'no-referrer',
-    cache: 'no-store',
-    headers: options.headers,
-    body: options.body,
-    signal: options.signal,
-  });
+```json
+{
+  "authProxyUrl": "https://<your-worker>.<your-subdomain>.workers.dev"
 }
 ```
 
-Call shapes then look like this (the `client_id` is a public OAuth application id, not a secret):
+`scripts/stage_site.py` stamps that value into the staged page's `webcraft-auth-proxy-url` meta tag. `scripts/make_offline.py` carries the same setting into the single-file HTML. A deployment may instead set the runtime global `window.__webcraftAuthProxyUrl` before the auth vault initializes. The vault prefers that global, then the meta tag. The base must be `https://…` (or `http://localhost`, `http://127.0.0.1`, or `http://[::1]` for local development) and must not contain query/fragment or dot-segment paths. Do not append `/v1/auth` to this setting: WebCraft adds it per request.
 
-```js
-const res = await fetch(
-  `${AUTH_PROXY_ORIGIN}/v1/auth/login.microsoftonline.com/consumers/oauth2/v2.0/devicecode`,
-  {
-    method: 'POST',
-    mode: 'cors',
-    credentials: 'omit',
-    cache: 'no-store',
-    headers: {
-      Accept: 'application/json',
-      'Content-Type': 'application/x-www-form-urlencoded',
-    },
-    body: new URLSearchParams({
-      client_id: '<public-client-id>',
-      scope: 'XboxLive.signin offline_access',
-    }),
-  },
-);
+For the Worker in this repository, configure `ALLOWED_ORIGINS` with the exact WebCraft page origin. For example:
+
+```text
+# Worker variable
+ALLOWED_ORIGINS=https://webcraft.example.com
+
+# WebCraft webcraft-version.json
+"authProxyUrl": "https://webcraft-auth.example.workers.dev"
 ```
 
-The eight existing call sites map one-to-one to the [route table](#route-contract): keep each upstream method, path, headers, and body unchanged; only the origin becomes `<worker-origin>/v1/auth/<upstream-host>`.
+The WebCraft page origin and the Worker origin are normally different. The browser adds the page `Origin`; the Worker checks it against `ALLOWED_ORIGINS` and returns that exact origin in CORS headers. The Worker origin is configured on the WebCraft side, not placed in `ALLOWED_ORIGINS` unless the pages are actually served from that origin. If the gateway is served under a same-origin path via your own routing/reverse proxy, set that public base in `authProxyUrl` and route it to this Worker's `/v1/auth/...` path.
 
 Integration notes:
 
@@ -222,7 +197,7 @@ Integration notes:
 - Upstream OAuth error responses (non-`3xx`) keep their status and JSON body, so existing device-code polling logic for `authorization_pending` / `slow_down` / `expired_token` can keep working unchanged.
 - `player/certificates` is the largest expected response. The default 16 KiB cap was chosen from the task requirements and is covered by tests, but live response sizes were not measured; if a legitimate response is larger, raise `MAX_BODY_BYTES` (for example to `32768`) and redeploy. The same applies to any other route that grows past the cap.
 - From `file://`, the browser sends `Origin: null`; include the literal `null` in `ALLOWED_ORIGINS` only under the tradeoff described above. A page served from a normal `https://` origin does not need it.
-- Paths must stay exact. Do not add a trailing slash, and do not URL-encode path separators.
+- Keep the gateway base free of trailing slashes if setting it via `window.__webcraftAuthProxyUrl`; the vault normalizes trailing slashes, but a clean origin is easier to audit. Paths under `/v1/auth` must stay exact: no trailing slash and no URL-encoded path separators.
 
 ## Local testing
 
@@ -282,6 +257,7 @@ Verified locally in this repository:
 
 Not verified or not included here:
 
+- WebCraft's configured-gateway code paths are covered by local JavaScript/red-team tests in the main repository, but no live Worker deployment or browser end-to-end sign-in was run here;
 - no live request was made to Microsoft, Xbox, or Mojang endpoints, so real response sizes, redirects, and header behavior are not exercised;
 - no browser end-to-end test was run from either an `https://` page or a `file://` page;
 - deployment was not performed, the Worker was not run under Wrangler/workerd locally, and `wrangler.toml` was not validated by a Wrangler CLI (the CLI is not installed here);
