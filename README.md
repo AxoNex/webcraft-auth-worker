@@ -182,7 +182,7 @@ Set the gateway base in `webcraft-version.json` before staging or packaging the 
 }
 ```
 
-`scripts/stage_site.py` stamps that value into the staged page's `webcraft-auth-proxy-url` meta tag. `scripts/make_offline.py` carries the same setting into the single-file HTML. A deployment may instead set the runtime global `window.__webcraftAuthProxyUrl` before the auth vault initializes. The vault prefers that global, then the meta tag. The base must be `https://…` (or `http://localhost`, `http://127.0.0.1`, or `http://[::1]` for local development) and must not contain query/fragment or dot-segment paths. Do not append `/v1/auth` to this setting: WebCraft adds it per request.
+`scripts/stage_site.py` stamps that value into the staged page's `webcraft-auth-proxy-url` meta tag. `scripts/make_offline.py` carries the same setting into the single-file HTML. For a one-off offline build, override the metadata without editing generated files: `python scripts/make_offline.py --web site --auth-proxy-url https://webcraft-auth.example.workers.dev`. Without `--auth-proxy-url`, the staged value is used; `--auth-proxy-url ""` omits the tag. A deployment may instead set the runtime global `window.__webcraftAuthProxyUrl` before the auth vault initializes. The vault prefers that global, then the meta tag. The base must be `https://…` (or `http://localhost`, `http://127.0.0.1`, or `http://[::1]` for local development) and must not contain query/fragment or dot-segment paths. Do not append `/v1/auth` to this setting: WebCraft adds it per request.
 
 For the Worker in this repository, configure `ALLOWED_ORIGINS` with the exact WebCraft page origin. For example:
 

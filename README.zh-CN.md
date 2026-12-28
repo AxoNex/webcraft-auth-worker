@@ -143,7 +143,7 @@ Fly.io Node 适配器把客户端请求体作为流交给同一个处理器，�
 }
 ```
 
-`scripts/stage_site.py` 将值写入暂存 HTML 的 `<meta name="webcraft-auth-proxy-url" ...>`；`scripts/make_offline.py` 把同一设置嵌入离线单文件 HTML。不要手改生成的 `site/` 或离线产物，不要仅为配置网关而升级 `webcraft-version.json` 的发布版本。部署也可在认证库初始化前设置运行时全局 `window.__webcraftAuthProxyUrl`；认证库优先它，其次 meta 标签。
+`scripts/stage_site.py` 将值写入暂存 HTML 的 `<meta name="webcraft-auth-proxy-url" ...>`；`scripts/make_offline.py` 把同一设置嵌入离线单文件 HTML。单次离线打包可用 `python scripts/make_offline.py --web site --auth-proxy-url https://webcraft-auth.example.workers.dev` 覆盖暂存元数据，无需修改生成文件；不传 `--auth-proxy-url` 时沿用暂存值，传空字符串 `--auth-proxy-url ""` 则不输出该标签。不要手改生成的 `site/` 或离线产物，不要仅为配置网关而升级 `webcraft-version.json` 的发布版本。部署也可在认证库初始化前设置运行时全局 `window.__webcraftAuthProxyUrl`；认证库优先它，其次 meta 标签。
 
 基础地址必须是 `https://…`（本地开发仅允许 `http://localhost`、`http://127.0.0.1`、`http://[::1]`），不能含查询、片段或点段路径。不要在 `authProxyUrl` 后加 `/v1/auth`，客户端会按每次请求自行追加固定上游路径与原始查询串。
 
