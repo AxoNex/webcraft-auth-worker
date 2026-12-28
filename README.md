@@ -1,5 +1,7 @@
 # WebCraft Auth Proxy
 
+[English](README.md) | [简体中文](README.zh-CN.md)
+
 A small, dependency-free Cloudflare Worker that relays a fixed set of browser authentication requests for WebCraft. Microsoft, Xbox, and Minecraft authentication endpoints do not send CORS headers, so a browser page cannot call them directly. This Worker adds CORS responses for explicitly allowed origins while forwarding only to eight hard-coded HTTPS endpoints.
 
 It is **not** a general-purpose proxy: there is no arbitrary URL forwarding, no open redirect, no cookie forwarding, no redirect following, no logging, no telemetry, no storage, and no third-party runtime dependency.
@@ -242,12 +244,15 @@ body-size cap. To additionally exercise one real outbound relay, set `WORKERD_LI
 WORKERD_LIVE=1 npm run test:workerd
 ```
 
-The live cases send two requests through local `workerd`: an unauthenticated GET to the fixed
-Minecraft profile endpoint, expecting upstream `401` JSON (`{"path":"/minecraft/profile"}`), and
-a device-code POST for the public client id used by WebCraft, expecting upstream `200` with a
-device code, user code, verification URI, expiry, and polling interval. The script checks only the
-response shape and sanitized CORS/security headers; it does not print or persist the codes. It
-sends no token or account data and does not complete an OAuth sign-in. The codes expire normally.
+The live cases go through local `workerd` to the real Microsoft/Xbox/Mojang endpoints on all eight
+fixed routes. They use only unauthenticated requests or deliberately invalid, non-account inputs:
+an unauthenticated profile GET (`401`), a valid device-code initiation (`200` with the expected
+response shape), an invalid device-code poll (`400 invalid_grant`), an invalid XBL ticket (`401`),
+an invalid XSTS token (`400`), invalid Minecraft identity tokens (`401` on the login and
+certificates routes), and an invalid session-join payload (`403`). Each case checks the relayed
+status and sanitized CORS/security headers; the script prints only case names and statuses. It
+does not print or persist the transient device code/user code and does not use a Microsoft
+account, valid token, or successful login. The device code expires normally.
 
 Coverage includes:
 
@@ -262,21 +267,94 @@ Coverage includes:
 
 ## Deployment (done by you, not by this repository)
 
-This repository was delivered without being deployed. No Cloudflare account, credentials, or remote resources were used. To deploy it yourself:
+This repository was delivered without being deployed to Cloudflare. The deployment below is run by
+you with your own account; it uses no repository secret. The tested local runtime was Wrangler
+`4.169.1`; the commands are the same for a recent Wrangler release that supports this
+`wrangler.toml`.
 
-1. Review `wrangler.toml`. Replace the placeholder values with your own:
-   - `name`: any Worker name you like;
-   - `compatibility_date`: keep a date supported by your Wrangler version;
-   - `[vars] ALLOWED_ORIGINS`: replace `https://example.com` with your exact WebCraft site origin. Add `, null` only if you deliberately want `file://` support. Never use `*`.
-2. Confirm logging stays off. The example sets `[observability] enabled = false`. Do not enable Workers Logs, Tail Workers, Logpush, or tracing for this Worker, and do not add logging middleware. If your Wrangler version does not recognize the `[observability]` table, remove that table and make sure the setting stays disabled in the Cloudflare dashboard. Cloudflare's own edge-level request metadata is outside this Worker's control.
-3. Log in with your own Cloudflare credentials and deploy with Wrangler, installed however you prefer (it is intentionally not a dependency of this repository):
+1. **Prerequisites.** Install Node.js 20 or newer and sign in to a Cloudflare account with Workers
+   enabled. Wrangler is intentionally not a dependency here, so `npx` fetches it. Check the CLI and
+   your account from this directory:
 
    ```sh
+   node --version
+   npx wrangler whoami
+   ```
+
+   If you are not signed in yet, run `npx wrangler login` and approve it in your own browser. Never
+   commit a `.wrangler/` directory, a `.dev.vars` file, or an API token.
+2. **Edit `wrangler.toml` for your deployment.** Keep `main = "src/index.js"`, choose a Worker
+   `name` that is unique in your account, and keep a `compatibility_date` supported by your
+   Wrangler. Set `[vars] ALLOWED_ORIGINS` to the exact browser origin(s) of the WebCraft pages:
+   scheme + host + port, with no path and no trailing slash. Replace the placeholder, for example
+   `ALLOWED_ORIGINS = "https://game.example.com,http://localhost:8000"`. Append `, null` only when
+   you deliberately serve offline `file://` builds that must use this Worker. Never use `*`.
+   `UPSTREAM_TIMEOUT_MS` defaults to `12000`, and `MAX_BODY_BYTES` defaults to `16384`; the sample
+   values are optional. `workers_dev = true` gives the default `workers.dev` URL without a custom
+   domain or route record. An account id, API token, and custom domain are not required for it.
+3. **Keep logging off.** The sample has `[observability] enabled = false`. Do not enable Workers
+   Logs, Tail Workers, Logpush, tracing, or dashboard/WAF request-body capture for this Worker, and
+   do not add logging middleware: requests and responses contain live tokens. If your Wrangler
+   version does not recognize `[observability]`, remove that table and verify the setting is off in
+   the dashboard. Cloudflare's edge-level request metadata is outside this Worker's control.
+4. **Validate and deploy.** Run the local checks before spending account quota:
+
+   ```sh
+   npm test
+   npm run check
+   npx wrangler deploy --dry-run
    npx wrangler deploy
    ```
 
-   For local development with Wrangler you can put local-only values in `.dev.vars` (ignored by git), for example `ALLOWED_ORIGINS=https://example.com`; never commit that file.
-4. Verify the deployed URL with your own checks, for example a request with your allowed origin and a request with a disallowed origin. The Worker intentionally answers non-browser requests without an `Origin` header.
+   The last command validates and uploads `src/index.js` using the edited configuration. A
+   first deployment to a new name normally prints a URL like
+   `https://webcraft-auth-proxy.<your-subdomain>.workers.dev`; use the exact HTTPS URL printed for
+   your account. Keep the Worker URL root only: the browser client adds `/v1/auth/...` itself.
+   Deploying again with edited variables is the update procedure. The Worker stores no user data,
+   so there is no database migration or storage binding to configure. Roll back with
+   `npx wrangler rollback` (or the dashboard) if needed.
+5. **Point the WebCraft build at the Worker.** In the main repository's root
+   `webcraft-version.json`, set `authProxyUrl` to that Worker base URL, for example
+   `"authProxyUrl": "https://webcraft-auth-proxy.example.workers.dev"`. Do not append `/v1/auth/`,
+   a route path, or a Microsoft endpoint to it. Then rebuild/stage the site with
+   `python scripts/stage_site.py`; it stamps `<meta name="webcraft-auth-proxy-url" ...>` into the
+   staged HTML. Offline packaging through `scripts/make_offline.py` embeds the same value. Do not
+   edit generated `site/` or offline artifacts by hand, and do not bump `webcraft-version.json`'s
+   release `version` just to configure a gateway. `authProxyUrl` is a build setting for your
+   deployment, not a secret and not a replacement for upstream authentication. Re-stage/rebuild
+   when you change the Worker URL; changing only `ALLOWED_ORIGINS` or limits does not require a
+   client rebuild.
+6. **Verify the deployed pair from the outside.** For a staged site, open the browser Network panel
+   during Microsoft sign-in and confirm the auth requests go to your Worker origin and complete;
+   a stale staged artifact without the meta tag reports that the gateway is not configured. For a
+   quick CORS check, substitute your URL and allowed origin:
+
+   ```sh
+   WORKER_URL='https://webcraft-auth-proxy.example.workers.dev'
+   APP_ORIGIN='https://game.example.com'
+   curl -i -X OPTIONS \
+     "$WORKER_URL/v1/auth/login.microsoftonline.com/consumers/oauth2/v2.0/devicecode" \
+     -H "Origin: $APP_ORIGIN" \
+     -H 'Access-Control-Request-Method: POST' \
+     -H 'Access-Control-Request-Headers: content-type'
+   curl -i -X OPTIONS \
+     "$WORKER_URL/v1/auth/login.microsoftonline.com/consumers/oauth2/v2.0/devicecode" \
+     -H 'Origin: https://not-allowed.example' \
+     -H 'Access-Control-Request-Method: POST'
+   ```
+
+   The allowed preflight should return the exact `Access-Control-Allow-Origin` and no credentials
+   grant (`204` in local `workerd` tests). The disallowed origin should return `403` with
+   `origin_not_allowed`, without an allow-origin header. A `403` in the browser usually means the
+   page's exact `Origin` is missing from `ALLOWED_ORIGINS` (for `file://`, that origin is `null`).
+   A `404` usually means the browser was given a URL ending in `/v1/auth/` already. Do not paste
+   device codes, tokens, or response bodies into a bug report or log collector.
+
+For local development you can put local-only values in `.dev.vars` (ignored by git), for example
+`ALLOWED_ORIGINS=https://example.com`; never commit that file. Start Wrangler with
+`npx wrangler dev --port 8792`, then in another terminal run
+`WORKERD_URL=http://127.0.0.1:8792 npm run test:workerd`; this exercises the real local runtime.
+The opt-in `WORKERD_LIVE=1` run makes the non-account upstream probes described above.
 
 `.wrangler/`, `.dev.vars`, `node_modules/`, and `coverage/` are gitignored. No account id, real domain, route pattern, or secret is present in `wrangler.toml`.
 
@@ -288,15 +366,14 @@ Verified locally in this repository:
 - syntax checks for the source files pass.
 - `wrangler deploy --dry-run` bundles `src/index.js` successfully with Wrangler `4.169.1` (about 13.7 KiB, 3.7 KiB gzip) and recognizes the three example `[vars]` bindings. This is bundle/config validation only: nothing was uploaded and no account was used.
 - `npm run test:workerd` passes against Wrangler `4.169.1` running locally on `workerd`: allowed preflight (`204`), disallowed origin (`403`), unknown fixed-route prefix (`404`), wrong method (`405`), forbidden preflight header (`403`), and oversized request (`413`) all matched the expected status and headers/error code. The default smoke script does not call an upstream service.
-- `WORKERD_LIVE=1 npm run test:workerd` passed once against that local server: an unauthenticated GET to the fixed `api.minecraftservices.com/minecraft/profile` route reached the real endpoint and relayed its `401` JSON (`path: /minecraft/profile`), with the expected allowed origin, `Vary: Origin`, `Cache-Control: no-store`, and no `Set-Cookie`, `Server`, or credentials grant.
-- The same opt-in live run also relayed a real device-code POST to `login.microsoftonline.com/consumers/oauth2/v2.0/devicecode` using WebCraft's public client id and the `XboxLive.signin offline_access` scope. Microsoft returned `200` JSON with the expected `device_code`, `user_code`, `verification_uri`, `expires_in`, and `interval` fields; the Worker kept the allowed origin, no-store, no-referrer/nosniff, and no `Set-Cookie`, `Server`, or credentials grant. No user completed sign-in, no token was requested, and the transient codes were neither printed nor stored by the smoke script.
+- `WORKERD_LIVE=1 npm run test:workerd` passed against local `workerd` on all eight fixed routes: profile `401`, device-code initiation `200`, invalid device-code poll `400` (`invalid_grant`), invalid-ticket XBL `401`, invalid-token XSTS `400`, invalid-token Minecraft login `401`, unauthenticated player certificates `401`, and invalid session join `403`. The device-code response had the expected fields. Every relayed response kept the allowed origin and no-store/no-referrer/nosniff headers and omitted `Set-Cookie`, `Server`, upstream CORS headers, and credentials grants. The transient codes were neither printed nor stored by the smoke script.
 
 Not verified or not included here:
 
 - WebCraft's configured-gateway code paths are covered by local JavaScript/red-team tests in the main repository, but no live Worker deployment or browser end-to-end sign-in was run here;
-- the only live upstream requests recorded here are the unauthenticated Minecraft profile GET and the device-code initiation described above; no user signed in, no token was requested or redeemed, and no Xbox/Minecraft authenticated flow or player-certificate response was exercised, so other real response sizes, redirects, and header behavior are not measured;
+- no user signed in, no valid token was requested or redeemed, and no successful Xbox/Minecraft authenticated response or player-certificate payload was obtained, so successful-flow response sizes, redirects, and header behavior are not measured;
 - no browser end-to-end test was run from either an `https://` page or a `file://` page;
-- deployment was not performed; local `workerd` behavior was checked only for the non-relaying cases listed above, not for an upstream request or the Cloudflare production runtime;
+- deployment was not performed; local `workerd` relay behavior was checked, but the Cloudflare production runtime was not;
 - Cloudflare's runtime-specific limits and behavior (such as subrequest limits and CPU time) were not measured;
 - `player/certificates` and other live response bodies were not measured against the default `MAX_BODY_BYTES`.
 
