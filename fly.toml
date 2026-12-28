@@ -1,26 +1,27 @@
-# Fly.io configuration for the Node.js deployment of webcraft-auth-proxy.
-# `app` is a placeholder: change it to a globally unique Fly.io app name.
-# ALLOWED_ORIGINS is intentionally not stored here; set it with `fly secrets`.
+# fly.toml app configuration file generated for webcraft-auth-worker on 2026-12-28T07:17:54Z
+#
+# See https://docs.fly.io/reference/configuration for information about how to use this file.
+#
 
-app = "webcraft-auth-proxy-change-me"
-primary_region = "sin"
+app = 'webcraft-auth-worker'
+primary_region = 'iad'
 
 [build]
-  dockerfile = "Dockerfile"
+  dockerfile = 'Dockerfile'
 
 [env]
-  PORT = "8080"
-  UPSTREAM_TIMEOUT_MS = "12000"
-  MAX_BODY_BYTES = "16384"
+  MAX_BODY_BYTES = '16384'
+  PORT = '8080'
+  UPSTREAM_TIMEOUT_MS = '12000'
 
 [http_service]
   internal_port = 8080
   force_https = true
-  auto_stop_machines = "stop"
+  auto_stop_machines = 'stop'
   auto_start_machines = true
   min_machines_running = 0
-  processes = ["app"]
+  processes = ['app']
 
 [[vm]]
-  size = "shared-cpu-1x"
-  memory = "256mb"
+  size = 'shared-cpu-1x'
+  memory = '256mb'
