@@ -2,14 +2,16 @@
   "name": "webcraft-auth-proxy",
   "version": "1.0.0",
   "private": true,
-  "description": "Fixed-destination Cloudflare Worker CORS relay for WebCraft's browser authentication flow",
+  "description": "Fixed-destination Cloudflare Worker and Fly.io CORS relay for WebCraft's browser authentication flow",
   "license": "MIT",
   "type": "module",
   "main": "src/index.js",
   "scripts": {
     "test": "node --test",
-    "check": "node --check src/index.js && node --check src/policy.js && node --check scripts/workerd-smoke.mjs",
-    "test:workerd": "node scripts/workerd-smoke.mjs"
+    "check": "node --check src/index.js && node --check src/policy.js && node --check src/fly.js && node --check scripts/workerd-smoke.mjs",
+    "test:workerd": "node scripts/workerd-smoke.mjs",
+    "start": "node src/fly.js",
+    "start:fly": "node src/fly.js"
   },
   "engines": {
     "node": ">=20"

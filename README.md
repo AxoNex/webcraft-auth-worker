@@ -1,8 +1,8 @@
-# WebCraft Auth Proxy
+# WebCraft Auth Proxy (Cloudflare Worker / Fly.io)
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-A small, dependency-free Cloudflare Worker that relays a fixed set of browser authentication requests for WebCraft. Microsoft, Xbox, and Minecraft authentication endpoints do not send CORS headers, so a browser page cannot call them directly. This Worker adds CORS responses for explicitly allowed origins while forwarding only to eight hard-coded HTTPS endpoints.
+A small, dependency-free authentication relay for a fixed set of browser requests from WebCraft. Microsoft, Xbox, and Minecraft authentication endpoints do not send CORS headers, so a browser page cannot call them directly. This service adds CORS responses for explicitly allowed origins while forwarding only to eight hard-coded HTTPS endpoints. The same policy runs as a Cloudflare Worker (`src/index.js`) or as a plain Node.js HTTP service packaged for Fly.io (`src/fly.js`, `Dockerfile`, `fly.toml`). Unless a section explicitly says Fly.io, “Worker” below refers to the shared request handler.
 
 It is **not** a general-purpose proxy: there is no arbitrary URL forwarding, no open redirect, no cookie forwarding, no redirect following, no logging, no telemetry, no storage, and no third-party runtime dependency.
 
@@ -26,13 +26,17 @@ No credentials belong in this repository. `ALLOWED_ORIGINS` is not a secret. Kee
 ## Repository layout
 
 ```text
-src/policy.js       route table, header allowlist, origin parsing, numeric limits
-src/index.js        Worker fetch handler: CORS, validation, relay, sanitization
-test/policy.test.js policy unit tests
-test/worker.test.js Worker contract tests using a mocked global fetch
-wrangler.toml       example deployment configuration (placeholders only)
-package.json        type: module, test scripts, no dependencies
-LICENSE             MIT
+src/policy.js        route table, header allowlist, origin parsing, numeric limits
+src/index.js         shared fetch handler: CORS, validation, relay, sanitization
+src/fly.js           Node.js HTTP adapter / Fly.io process entry point
+test/policy.test.js  policy unit tests
+test/worker.test.js  Worker contract tests using a mocked global fetch
+test/fly.test.js     Fly.io Node adapter integration tests on loopback sockets
+wrangler.toml        example Cloudflare deployment configuration (placeholders only)
+fly.toml             example Fly.io configuration (placeholder app name)
+Dockerfile           Node 22 image for Fly.io; no build step or dependencies
+package.json         type: module, test scripts, no dependencies
+LICENSE              MIT
 ```
 
 ## Route contract
@@ -152,7 +156,7 @@ Preflight cache is up to 10 minutes (`Access-Control-Max-Age: 600`); allowlist c
 
 ## Configuration
 
-Configured through Worker environment variables (via `wrangler.toml` `[vars]` or the Cloudflare dashboard). No KV, D1, R2, Durable Objects, service bindings, or secrets are required.
+Configured through environment variables (Cloudflare `[vars]`/dashboard, or Fly.io `[env]`/`fly secrets`). No KV, D1, R2, Durable Objects, service bindings, databases, or build step are required.
 
 | Variable | Required | Default | Meaning |
 | --- | --- | --- | --- |
@@ -163,6 +167,8 @@ Configured through Worker environment variables (via `wrangler.toml` `[vars]` or
 `UPSTREAM_TIMEOUT_MS` starts just before the upstream fetch and is cleared when the response is complete or fails. The timer aborts the upstream `AbortSignal`, which also stops body reads; a client disconnect (`request.signal`) aborts the upstream request as well. A request body that is still being read is not covered by the upstream timeout.
 
 The Worker performs at most one buffered copy of the request body and one of the upstream response body. With defaults, a single request buffers at most 32 KiB across both directions, on top of runtime overhead. Response status codes and all non-`Content-Type` headers from upstream are not buffered or relayed.
+
+The Fly.io adapter passes Node request bodies as a stream to the same handler, so `MAX_BODY_BYTES` is enforced while reading rather than after buffering the whole client upload. It maps client disconnects to the handler's `AbortSignal` and reuses the same routes, origin checks, timeouts, response header sanitizer, error JSON, and `HEAD` behavior. The adapter writes no request logs. `PORT` (default `8080`) and `HOST` (default `0.0.0.0`) control only the Node listener.
 
 ## Calling from WebCraft
 
@@ -217,7 +223,7 @@ Some restricted sandboxes forbid the child-process spawning that Node's default 
 node --test --test-isolation=none
 ```
 
-The suite mocks `globalThis.fetch`; it makes no real network requests and needs no credentials.
+The suite mocks `globalThis.fetch`; it makes no outbound network requests and needs no credentials. The Fly adapter tests start temporary loopback HTTP servers to exercise the real Node request/response bridge.
 
 If Wrangler is installed, a local bundle dry run checks the deployment entry point and example
 bindings without deploying or requiring account credentials:
@@ -264,6 +270,7 @@ Coverage includes:
 - upstream response handling: redirect statuses 300–308 and opaque redirects, network failures, timeouts including body-read stalls, oversized bodies (declared and streamed), non-2xx relay, and header stripping (`Set-Cookie`, `Location`, `Server`, upstream CORS headers, cache headers);
 - timeout configuration and clamping, timer cleanup on success/timeout/client abort, client abort propagating upstream, and no console output;
 - `HEAD` requests: `405` on allowed routes, bodyless error responses (`404`, `403`, `503`) with their headers preserved, and no upstream call.
+- Fly.io adapter: allowed CORS preflight without upstream, allowed POST with raw query/header/body forwarding through the shared handler, sanitized upstream response headers, disallowed-origin rejection, streaming request-size enforcement, timeout mapped to `504`, fail-closed missing configuration, bodyless `HEAD`, and listener configuration validation.
 
 ## Deployment (done by you, not by this repository)
 
@@ -358,12 +365,64 @@ The opt-in `WORKERD_LIVE=1` run makes the non-account upstream probes described 
 
 `.wrangler/`, `.dev.vars`, `node_modules/`, and `coverage/` are gitignored. No account id, real domain, route pattern, or secret is present in `wrangler.toml`.
 
+### Fly.io deployment (done by you)
+
+The repository ships the Fly.io configuration and has been exercised locally with Node.js, but it has **not** been built with Docker, launched on Fly.io, or given any Fly.io credentials or secrets here. The Node adapter uses only built-in modules; `npm install` is not required.
+
+1. **Install and sign in to the Fly.io CLI.** Install `flyctl`, then authenticate and check access with `fly auth login` and `fly auth whoami`. Keep your API token out of this repository and command history. Docker is not required for a remote Fly.io builder; if you build locally, install Docker too.
+2. **Choose the app name and region.** Edit `fly.toml`: replace the globally unique placeholder `app = "webcraft-auth-proxy-change-me"` and choose a nearby `primary_region` (the example uses `sin`). Keep [`Dockerfile`](Dockerfile) as the builder and `internal_port = 8080`; `force_https = true` makes Fly.io terminate public TLS and redirect plain HTTP. `auto_stop_machines`/`auto_start_machines` allow scale-to-zero; change them if you need an always-warm machine.
+3. **Configure the browser origin without committing it.** `fly.toml` intentionally has no `ALLOWED_ORIGINS`, so a machine with no configuration fails closed (`503 proxy_not_configured`). Set it as a Fly.io secret, using the exact page origin(s) with scheme, host, and optional port only:
+
+   ```sh
+   fly secrets set ALLOWED_ORIGINS='https://game.example.com'
+   # Multiple exact origins, with a shell-quoted comma-separated value:
+   fly secrets set ALLOWED_ORIGINS='https://game.example.com,http://localhost:8000'
+   # Only when you deliberately want file:// builds to authenticate:
+   fly secrets set ALLOWED_ORIGINS='https://game.example.com,null'
+   ```
+
+   Never use `*`, a path, or a trailing slash in an origin. `ALLOWED_ORIGINS` is a CORS policy, not a secret and not user authentication; Fly.io secrets prevent committing deployment-specific values. `fly secrets set` restarts machines when values change. The optional `UPSTREAM_TIMEOUT_MS` and `MAX_BODY_BYTES` variables are in `[env]` with the shared defaults; override them with `fly secrets set` or `fly.toml` as needed. Fly.io injects `PORT=8080` via `[env]`; the process also defaults to `8080` if it is absent.
+4. **Privacy and operator controls.** The service writes no request, header, body, or error logs. Requests and responses still contain live tokens, so do not add logging middleware, request-body capture, or an APM agent. Fly.io machines and its edge necessarily process TLS-terminated traffic and retain platform operational logs; review your organization's logging and retention settings and limit machine access to operators you trust. The process runs as the unprivileged `node` user in the image. `force_https` prevents a public plaintext endpoint but does not replace access control. The relay is intentionally callable by non-browser clients without an `Origin`; CORS does not authenticate callers. Add platform-level rate limiting without body logging if abuse of your account quota matters.
+5. **Validate before deployment.** In this repository run the local suite and syntax checks:
+
+   ```sh
+   npm test
+   npm run check
+   ```
+
+   A direct local Node deployment can be probed on loopback (pick your own origin and port):
+
+   ```sh
+   ALLOWED_ORIGINS='https://game.example.com' PORT=8787 npm start
+   ```
+
+   In another terminal, send an allowed preflight and a disallowed one:
+
+   ```sh
+   curl -i -X OPTIONS \
+     'http://127.0.0.1:8787/v1/auth/login.microsoftonline.com/consumers/oauth2/v2.0/devicecode' \
+     -H 'Origin: https://game.example.com' \
+     -H 'Access-Control-Request-Method: POST' \
+     -H 'Access-Control-Request-Headers: content-type'
+   curl -i -X OPTIONS \
+     'http://127.0.0.1:8787/v1/auth/login.microsoftonline.com/consumers/oauth2/v2.0/devicecode' \
+     -H 'Origin: https://not-allowed.example' \
+     -H 'Access-Control-Request-Method: POST'
+   ```
+
+   Expect `204` with the exact echoed origin for the first and `403 origin_not_allowed` with no allow-origin header for the second. Never include live tokens, device codes, or response bodies in a check artifact. If Docker is installed and you want to verify the image before pushing it, `docker build -t webcraft-auth-proxy .` followed by `docker run --rm -p 8787:8080 -e ALLOWED_ORIGINS=https://game.example.com webcraft-auth-proxy` runs the same process; Docker build was not run in this workspace.
+6. **Create and deploy the app.** From the repository root, review `fly.toml` with `fly launch --no-deploy` (or inspect it directly), then deploy with `fly deploy`. If the app does not exist yet, run `fly apps create <globally-unique-name>`, update `fly.toml`'s `app`, then deploy; you can also use `fly launch` and let it create the app from the checked-in config. The first deploy builds the pinned Node 22 slim image, starts one machine, and prints the public `https://<your-app>.fly.dev` hostname. Verify with `fly status` and `fly logs`. To roll back, use `fly releases` / `fly deploy --image <previous-image>` or redeploy an earlier commit; there is no database or persistent volume to migrate.
+7. **Point WebCraft at the Fly.io URL.** Set `authProxyUrl` in the main repository's `webcraft-version.json` to the public Fly.io origin only, for example `"authProxyUrl": "https://your-app.fly.dev"` (do not append `/v1/auth`). Re-stage/rebuild WebCraft as described above; changing a secret or region does not require a client rebuild, but changing the public hostname does. Configure `ALLOWED_ORIGINS` with the WebCraft page's origin, not the Fly.io app origin. Verify the deployed preflight from outside with `curl`, then use the browser Network panel for the real sign-in. You can switch between a Cloudflare Worker URL and a Fly.io URL by changing only this build setting; the protocol and relay contract are identical.
+
+Do not commit `.fly/` or local Docker state. Machine `/app` contains only `package.json`, `src/`, and the base image; `node_modules` is absent because there are no dependencies.
+
 ## Verification status and limitations
 
 Verified locally in this repository:
 
-- the full Node built-in test suite passes against the Worker module with a mocked `fetch` (no network);
-- syntax checks for the source files pass.
+- the full Node built-in test suite passes (50 tests: 43 Worker/policy tests with a mocked `fetch`, plus 7 Fly.io adapter integration tests on loopback sockets with no outbound network);
+- syntax checks for the source files pass;
+- the real `node src/fly.js` process was exercised on loopback: an allowed preflight returned `204` with the exact echoed origin, a disallowed preflight returned `403 origin_not_allowed` without an allow-origin header, and an unauthenticated profile `GET` through the real upstream returned `401` with the relayed status, cleaned headers, and no browser credentials grant. The server was stopped after the probe;
 - `wrangler deploy --dry-run` bundles `src/index.js` successfully with Wrangler `4.169.1` (about 13.7 KiB, 3.7 KiB gzip) and recognizes the three example `[vars]` bindings. This is bundle/config validation only: nothing was uploaded and no account was used.
 - `npm run test:workerd` passes against Wrangler `4.169.1` running locally on `workerd`: allowed preflight (`204`), disallowed origin (`403`), unknown fixed-route prefix (`404`), wrong method (`405`), forbidden preflight header (`403`), and oversized request (`413`) all matched the expected status and headers/error code. The default smoke script does not call an upstream service.
 - `WORKERD_LIVE=1 npm run test:workerd` passed against local `workerd` on all eight fixed routes: profile `401`, device-code initiation `200`, invalid device-code poll `400` (`invalid_grant`), invalid-ticket XBL `401`, invalid-token XSTS `400`, invalid-token Minecraft login `401`, unauthenticated player certificates `401`, and invalid session join `403`. The device-code response had the expected fields. Every relayed response kept the allowed origin and no-store/no-referrer/nosniff headers and omitted `Set-Cookie`, `Server`, upstream CORS headers, and credentials grants. The transient codes were neither printed nor stored by the smoke script.
@@ -374,6 +433,7 @@ Not verified or not included here:
 - no user signed in, no valid token was requested or redeemed, and no successful Xbox/Minecraft authenticated response or player-certificate payload was obtained, so successful-flow response sizes, redirects, and header behavior are not measured;
 - no browser end-to-end test was run from either an `https://` page or a `file://` page;
 - deployment was not performed; local `workerd` relay behavior was checked, but the Cloudflare production runtime was not;
+- the Fly.io deployment was not performed, the Docker image was not built here, and Fly.io machine/platform behavior (TLS termination, scale-to-zero, logging, limits) was not measured; only the Node HTTP adapter and shared handler were exercised locally;
 - Cloudflare's runtime-specific limits and behavior (such as subrequest limits and CPU time) were not measured;
 - `player/certificates` and other live response bodies were not measured against the default `MAX_BODY_BYTES`.
 

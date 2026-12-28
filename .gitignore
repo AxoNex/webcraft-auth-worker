@@ -1,5 +1,6 @@
-# Wrangler local state and local-only variables
+# Wrangler / Fly.io local state and local-only variables
 .wrangler/
+.fly/
 .dev.vars
 .dev.vars.*
 

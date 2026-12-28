@@ -1,8 +1,8 @@
-# WebCraft 身份认证代理（Cloudflare Worker）
+# WebCraft 身份认证代理（Cloudflare Worker / Fly.io）
 
 [English](README.md) | **简体中文**
 
-这是一个无第三方运行时依赖的小型 Cloudflare Worker：为 WebCraft 浏览器端所需的八条微软、Xbox 和 Minecraft 身份认证请求补充 CORS 响应头。上游不返回浏览器可用的 CORS 头，所以页面不能直接调用；本 Worker 只转发到**硬编码的八个 HTTPS 上游端点**。
+这是一个无第三方运行时依赖的小型 WebCraft 身份认证中继：为 WebCraft 浏览器端所需的八条微软、Xbox 和 Minecraft 身份认证请求补充 CORS 响应头。上游不返回浏览器可用的 CORS 头，所以页面不能直接调用；代理只转发到**硬编码的八个 HTTPS 上游端点**。同一套策略既可作为 Cloudflare Worker（`src/index.js`）运行，也可作为普通 Node.js HTTP 服务运行并已配置 Fly.io 镜像（`src/fly.js`、`Dockerfile`、`fly.toml`）。除特别说明 Fly.io 的章节外，下文“Worker”泛指共享请求处理器。
 
 它**不是**通用代理：不支持任意 URL、开放重定向、转发 Cookie、跟随上游重定向、日志、遥测、存储或第三方依赖。
 
@@ -26,16 +26,20 @@
 ## 仓库结构
 
 ```text
-src/policy.js       路由表、请求头白名单、Origin 解析、数值限制
-src/index.js        Worker fetch 处理器：CORS、校验、转发、响应头清理
-test/policy.test.js policy 单元测试
-test/worker.test.js 使用模拟 fetch 的 Worker 契约测试
+src/policy.js         路由表、请求头白名单、Origin 解析、数值限制
+src/index.js          共享 fetch 处理器：CORS、校验、转发、响应头清理
+src/fly.js            Node.js HTTP 适配器 / Fly.io 进程入口
+test/policy.test.js   policy 单元测试
+test/worker.test.js   使用模拟 fetch 的 Worker 契约测试
+test/fly.test.js      在回环套接字上测试 Fly.io Node 适配器
 scripts/workerd-smoke.mjs 本地 workerd 运行时烟雾测试
-wrangler.toml       部署示例配置（仅占位值）
-package.json        ESM、测试脚本、无运行时依赖
-README.md           英文说明与部署流程
-README.zh-CN.md     本中文说明与部署流程
-LICENSE             MIT
+wrangler.toml         Cloudflare 部署示例配置（仅占位值）
+fly.toml              Fly.io 部署示例配置（app 为占位名）
+Dockerfile            Node 22 镜像，无构建步骤、无依赖
+package.json          ESM、测试脚本、无运行时依赖
+README.md             英文说明与部署流程
+README.zh-CN.md       本中文说明与部署流程
+LICENSE               MIT
 ```
 
 ## 路由契约
@@ -115,7 +119,7 @@ LICENSE             MIT
 
 ## 配置
 
-通过 Worker 环境变量配置（`wrangler.toml` 的 `[vars]` 或 Cloudflare 仪表板），不需要 KV、D1、R2、Durable Objects、服务绑定或密钥。
+通过环境变量配置（Cloudflare 的 `[vars]`/仪表板，或 Fly.io 的 `[env]`/`fly secrets`）。不需要 KV、D1、R2、Durable Objects、服务绑定、数据库或构建步骤。
 
 | 变量 | 必需 | 默认 | 含义 |
 | --- | --- | --- | --- |
@@ -124,6 +128,8 @@ LICENSE             MIT
 | `MAX_BODY_BYTES` | 否 | `16384` | 分别应用于请求体与上游响应体的字节上限。仅非负整数，非法值退回 `16384`；`0` 取消限制（无界内存缓冲，不建议）。 |
 
 超时从上游 fetch 前开始，响应完整或失败时清除；计时器 abort 上游 `AbortSignal`（同时中止 body 读取），客户端断开（`request.signal`）也会中止上游。尚在读取的请求体不包含在上游超时内。默认情况下一次请求两方向最多各缓冲 16 KiB（合计 32 KiB，另加运行时开销）。
+
+Fly.io Node 适配器把客户端请求体作为流交给同一个处理器，因此 `MAX_BODY_BYTES` 在读取过程中生效，不会先完整缓冲客户端上传。它把客户端断开映射到处理器的 `AbortSignal`，并复用完全相同的路由、来源检查、超时、响应头清理、错误 JSON 与 `HEAD` 行为。适配器不写请求日志。`PORT`（默认 `8080`）和 `HOST`（默认 `0.0.0.0`）只控制 Node 监听。
 
 ## WebCraft 如何调用
 
@@ -172,7 +178,7 @@ ALLOWED_ORIGINS = "https://webcraft.example.com"
 
 ## 本地测试
 
-需要 Node.js 20+（本项目在 Node v26.7.0 上测过），无依赖、无需安装。单元测试模拟 `globalThis.fetch`，不访问真实网络、不需要凭据：
+需要 Node.js 20+（本项目在 Node v26.7.0 上测过），无依赖、无需安装。测试模拟 `globalThis.fetch`，不访问外网上游、不需要凭据。Fly 适配器测试会在本机回环地址启动临时 HTTP 服务，实际走通 Node 请求/响应桥接：
 
 ```sh
 npm test
@@ -218,6 +224,8 @@ WORKERD_URL=http://127.0.0.1:8792 WORKERD_LIVE=1 npm run test:workerd
 活测走本地 `workerd` 到真实微软/Xbox/Mojang 上游，但在八条路由中只用未认证请求或故意无效的非账户输入：未认证 profile `GET` 得 `401`；有效设备码启动得 `200` 及预期字段；无效设备码轮询得 `400 invalid_grant`；无效 XBL ticket `401`；无效 XSTS token `400`；无效 Minecraft 令牌登录/证书 `401`；无效会话加入载荷 `403`。每项核对状态及清理后的 CORS/安全头。脚本只打印用例名和状态，不打印/保存临时 device code、user code，不使用微软账户、有效 token 或成功登录；设备码到期自然失效。它不会验证成功认证后的真实响应、证书大小或完整 OAuth 流程。
 
 单元/集成测试覆盖八条路由精确匹配、相似前缀、主机大小写、编码穿越及反斜杠点段；每条允许路由的固定 HTTPS 上游、方法、转发头集合、字节体、`redirect: 'manual'` 与 `AbortSignal`；查询串原样保留；CORS Origin 校验及伪造头；请求上限/流式溢出/声明的 Content-Length 虚假/不可读流；上游重定向、网络错误、超时、超限响应及安全头清理；超时配置夹取/取消/清理；`HEAD` 的无 body 错误等。
+
+Fly 适配器额外覆盖：不访问上游的允许来源预检；经共享处理器转发允许的 POST（查询串、头、字节体原样）；上游响应头清理；拒绝不允许的来源；读取请求流时执行大小上限；上游超时返回 `504`；缺少配置时 fail-closed；`HEAD` 无响应体；监听配置校验。
 
 ## 部署（由部署者完成）
 
@@ -266,11 +274,63 @@ WORKERD_URL=http://127.0.0.1:8792 WORKERD_LIVE=1 npm run test:workerd
 
 `.wrangler/`、`.dev.vars`、`node_modules/`、`coverage/` 被 Git 忽略。示例配置不含账户 id、真实域名、路由模式或秘密。
 
+### Fly.io 部署（由部署者完成）
+
+仓库已包含 Fly.io 配置并在本机用 Node.js 验证过适配器，但本工作区**未执行 Docker 构建、未部署到 Fly.io、也未使用任何 Fly.io 凭据或 secrets**。Node 适配器只依赖内置模块，无需 `npm install`。
+
+1. **安装并登录 Fly.io CLI。** 安装 `flyctl`，执行 `fly auth login` 与 `fly auth whoami` 检查权限。API token 不要写进仓库或命令历史。使用 Fly.io 远程构建机不需要本机安装 Docker；如要本机构建镜像则安装 Docker。
+2. **选择 app 名与区域。** 编辑 `fly.toml`，把全局唯一的占位名 `app = "webcraft-auth-proxy-change-me"` 换成你的名称，并把 `primary_region` 改为适合访问的地区（示例 `sin`）。保留 [`Dockerfile`](Dockerfile) 和 `internal_port = 8080`；`force_https = true` 让 Fly.io 终止公网 TLS 并重定向明文 HTTP。`auto_stop_machines`/`auto_start_machines` 默认允许缩到零；若希望机器常驻，可设 `min_machines_running = 1` 并禁用自动停机。
+3. **设置浏览器来源，不写进公开配置。** `fly.toml` 故意不提供 `ALLOWED_ORIGINS`，未配置的机器会 fail-closed（`503 proxy_not_configured`）。用 Fly.io secret 设置为精确页面 Origin（只有协议、主机、可选端口）：
+
+   ```sh
+   fly secrets set ALLOWED_ORIGINS='https://game.example.com'
+   # 多个精确来源：逗号分隔且整体由 shell 引用
+   fly secrets set ALLOWED_ORIGINS='https://game.example.com,http://localhost:8000'
+   # 只有确实要允许 file:// 构建认证时才添加显式 null
+   fly secrets set ALLOWED_ORIGINS='https://game.example.com,null'
+   ```
+
+   绝不能使用 `*`、带路径或末尾斜杠的 Origin。`ALLOWED_ORIGINS` 是 CORS 边界，不是用户认证，也不是机密；放在 Fly.io secret 是为了不把具体部署值提交到仓库。`fly secrets set` 更新后会重启机器。可选的 `UPSTREAM_TIMEOUT_MS` 与 `MAX_BODY_BYTES` 已在 `[env]` 写为共享默认值，可按需用 `fly secrets set` 或修改 `fly.toml` 覆盖。Fly.io 通过 `[env]` 注入 `PORT=8080`，缺失时进程也默认 `8080`。
+4. **隐私与运维控制。** 服务不打印请求、头、响应体或异常日志，但流量含实时令牌，不要加请求日志中间件、body 采集或 APM agent。Fly.io 机器/边缘必须处理 TLS 终止后的流量并保留平台运维日志；请检查组织的日志与保留设置，只让可信运维者访问机器。镜像以非特权 `node` 用户运行。`force_https` 防止公网明文入口，但不能代替访问控制。与 Cloudflare 版一样，不带 `Origin` 的非浏览器调用者可直接调用固定路由，CORS 不认证调用者；若担心额度被滥用，可在平台边缘加不记录 body 的限流。
+5. **部署前本地验证。** 在本仓库执行：
+
+   ```sh
+   npm test
+   npm run check
+   ```
+
+   也可在回环地址直接启动 Node 版本（换成自己的来源与端口）：
+
+   ```sh
+   ALLOWED_ORIGINS='https://game.example.com' PORT=8787 npm start
+   ```
+
+   在另一终端测试允许与不允许的预检：
+
+   ```sh
+   curl -i -X OPTIONS \
+     'http://127.0.0.1:8787/v1/auth/login.microsoftonline.com/consumers/oauth2/v2.0/devicecode' \
+     -H 'Origin: https://game.example.com' \
+     -H 'Access-Control-Request-Method: POST' \
+     -H 'Access-Control-Request-Headers: content-type'
+   curl -i -X OPTIONS \
+     'http://127.0.0.1:8787/v1/auth/login.microsoftonline.com/consumers/oauth2/v2.0/devicecode' \
+     -H 'Origin: https://not-allowed.example' \
+     -H 'Access-Control-Request-Method: POST'
+   ```
+
+   第一条应为 `204` 并精确回显 Origin；第二条应为 `403 origin_not_allowed` 且无允许来源头。不要把活 token、设备码或响应体保存进检查产物。若本机已装 Docker 且想先验证镜像，可执行 `docker build -t webcraft-auth-proxy .`，再执行 `docker run --rm -p 8787:8080 -e ALLOWED_ORIGINS=https://game.example.com webcraft-auth-proxy`；本工作区未运行 Docker 构建。
+6. **创建并部署应用。** 在仓库根可用 `fly launch --no-deploy` 审核或直接查看 `fly.toml`，再执行 `fly deploy`。若 app 尚不存在，可先 `fly apps create <globally-unique-name>` 并同步修改 `fly.toml` 的 `app`，或使用 `fly launch` 按已提交配置创建。首次部署构建固定 Node 22 slim 镜像、启动一台机器并输出公网 `https://<your-app>.fly.dev` 地址。用 `fly status` 与 `fly logs` 检查。回退可用 `fly releases` / `fly deploy --image <previous-image>` 或重新部署旧提交；没有数据库或持久卷需要迁移。
+7. **让 WebCraft 指向 Fly.io 地址。** 在主仓库根 `webcraft-version.json` 把 `authProxyUrl` 设为公开 Fly.io 根地址，例如 `"authProxyUrl": "https://your-app.fly.dev"`，不要加 `/v1/auth`。按前文重新 stage/构建 WebCraft；改 secret 或区域不需重建客户端，但改公网主机名需要。`ALLOWED_ORIGINS` 写 WebCraft 页面的 Origin，不是 Fly.io app 的 Origin。部署后先用 `curl` 验证公网预检，再在浏览器 Network 面板确认实际登录。Cloudflare Worker 与 Fly.io 两个入口可只切换这个构建设置；协议与路由契约完全相同。
+
+不要把 `.fly/` 或本机 Docker 状态提交进仓库。机器内的 `/app` 只包含 `package.json`、`src/` 和基础镜像；由于没有依赖，不打包 `node_modules`。
+
 ## 验证状态与限制
 
 已在本地验证：
 
-- Node 内置测试套件针对模拟 `fetch` 全部通过；源码与脚本语法检查通过；
+- Node 内置测试套件全部通过（50 项：43 项针对模拟 `fetch` 的 Worker/policy 测试，7 项在回环套接字上运行的 Fly.io Node 适配器集成测试）；源码与脚本语法检查通过；
+- 已在回环地址实际启动 `node src/fly.js` 进程验证：允许的来源预检返回 `204` 并精确回显 Origin，不允许的来源返回 `403 origin_not_allowed` 且无允许来源头；不带凭据访问 profile 的上游实测返回 `401`，中继保留状态并清理响应头、未授予浏览器凭据。验证后已停止进程；
 - `wrangler deploy --dry-run` 用 Wrangler `4.169.1` 成功打包 `src/index.js`（约 13.7 KiB，gzip 约 3.7 KiB）并识别三个变量，只验证打包/配置，**未上传、未用 Cloudflare 账户**；
 - `npm run test:workerd` 对 Wrangler `4.169.1` 驱动的真实本地 `workerd` 通过：允许预检 `204`、不允许来源 `403`、未知固定路由前缀 `404`、错误方法 `405`、预检禁止头 `403`、超限请求 `413`，状态与头/错误码符合预期；默认烟雾不发上游；
 - `WORKERD_LIVE=1 npm run test:workerd` 对本地 `workerd` 通过全部八路由：profile `401`、设备码发起 `200`、无效设备码轮询 `400 invalid_grant`、无效票 XBL `401`、无效 token XSTS `400`、无效 Minecraft 令牌登录 `401`、未认证玩家证书 `401`、无效会话加入 `403`。设备码响应字段完整；每个转发响应保留允许的 Origin 及 no-store/no-referrer/nosniff，移除 `Set-Cookie`、`Server`、上游 CORS 头与凭据授权。临时码未打印或保存。
@@ -278,6 +338,7 @@ WORKERD_URL=http://127.0.0.1:8792 WORKERD_LIVE=1 npm run test:workerd
 未验证或不包含：
 
 - 未部署到 Cloudflare，未测生产运行时；本地 `workerd` 转发行为已实测，Cloudflare 生产限制（如子请求数量、CPU 时间）与边缘行为未测；
+- 未部署到 Fly.io，未在本工作区构建 Docker 镜像，未实测 Fly.io 的 TLS 终止、缩容到零、日志或平台限制；只实测了本地 Node HTTP 适配器和共享处理器；
 - 未用真实微软账户完成浏览器登录；没有有效令牌被请求、兑换或用于成功 Xbox/Minecraft 认证响应、玩家证书响应，未测量成功流程响应大小/重定向/其余头；无完整真实 OAuth 或证书 payload 验证；
 - `player/certificates` 及其他真实响应体相对默认 `MAX_BODY_BYTES` 的大小未实测；
 - 未从 `https://` 页面或 `file://` 页面进行完整浏览器端到端登录；主仓库只有本地 JS/红队测试覆盖网关代码路径；
