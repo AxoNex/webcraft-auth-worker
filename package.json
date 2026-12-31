@@ -8,7 +8,7 @@
   "main": "src/index.js",
   "scripts": {
     "test": "node --test",
-    "check": "node --check src/index.js && node --check src/policy.js && node --check src/fly.js && node --check scripts/workerd-smoke.mjs",
+    "check": "node --check src/index.js && node --check src/policy.js && node --check src/http.js && node --check src/room.js && node --check src/room-do.js && node --check src/p2p-memory.js && node --check src/ws-node.js && node --check src/fly.js && node --check scripts/workerd-smoke.mjs",
     "test:workerd": "node scripts/workerd-smoke.mjs",
     "start": "node src/fly.js",
     "start:fly": "node src/fly.js"

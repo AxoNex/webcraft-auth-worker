@@ -1,14 +1,19 @@
-// Fly.io / plain Node.js HTTP adapter for the authentication proxy.
+// Fly.io / plain Node.js HTTP + WebSocket adapter for the authentication proxy
+// and the in-memory P2P signaling rooms.
 //
 // The request policy, allowlist, upstream destinations, error shape and
 // response headers all live in index.js. This file only translates between
-// Node's HTTP primitives and the Fetch API objects used by that handler.
+// Node's HTTP primitives and the Fetch API objects used by that handler, and
+// routes WebSocket upgrades to the in-memory room store (src/p2p-memory.js).
+// Rooms are process-local: run a single instance and do not scale horizontally.
 
 import { createServer } from 'node:http';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { pathToFileURL } from 'node:url';
 import worker from './index.js';
+import { matchP2PRoute } from './room.js';
+import { MemoryP2PRooms } from './p2p-memory.js';
 
 const FALLBACK_HOST = '0.0.0.0';
 const FALLBACK_PORT = 8080;
@@ -63,8 +68,30 @@ async function writeWorkerResponse(response, res) {
   await pipeline(Readable.fromWeb(response.body), res);
 }
 
+function rejectUpgrade(socket, status, code, message) {
+  const body = JSON.stringify({ error: { code, message } });
+  const text = status === 404 ? 'Not Found' : status === 405 ? 'Method Not Allowed' : 'Upgrade Required';
+  const head = [
+    `HTTP/1.1 ${status} ${text}`,
+    'Content-Type: application/json; charset=utf-8',
+    'Cache-Control: no-store',
+    'Connection: close',
+    `Content-Length: ${Buffer.byteLength(body)}`,
+    '',
+    '',
+  ].join('\r\n');
+  try {
+    socket.end(head + body);
+  } catch {
+    // ignore
+  }
+}
+
 export function createFlyServer({ env = process.env, fetchImpl = worker.fetch } = {}) {
-  return createServer((req, res) => {
+  const memory = new MemoryP2PRooms({ env });
+  // The Worker handler sees the in-memory room namespace as P2P_ROOMS.
+  const effectiveEnv = { ...env, P2P_ROOMS: memory.namespace() };
+  const server = createServer((req, res) => {
     void (async () => {
       const controller = new AbortController();
       const abortOnClose = () => {
@@ -91,8 +118,13 @@ export function createFlyServer({ env = process.env, fetchImpl = worker.fetch } 
 
         const url = new URL(req.url ?? '/', INTERNAL_ORIGIN).href;
         const request = new Request(url, init);
-        const response = await fetchImpl(request, env);
+        const response = await fetchImpl(request, effectiveEnv);
         if (res.destroyed) return;
+        // A handler may reject a request (bad Origin, 413, ...) without reading
+        // its body. Node destroys sockets with unread request bodies when the
+        // response finishes, so tell the client not to reuse this connection;
+        // otherwise a pooled connection may reset the next request.
+        if (!req.complete) res.setHeader('Connection', 'close');
         await writeWorkerResponse(response, res);
       } catch {
         if (res.destroyed || res.writableEnded) return;
@@ -108,6 +140,29 @@ export function createFlyServer({ env = process.env, fetchImpl = worker.fetch } 
       }
     })();
   });
+
+  server.on('upgrade', (req, socket, head) => {
+    let pathname;
+    try {
+      pathname = new URL(req.url ?? '/', INTERNAL_ORIGIN).pathname;
+    } catch {
+      rejectUpgrade(socket, 404, 'not_found', 'Not found.');
+      return;
+    }
+    const route = matchP2PRoute(pathname);
+    if (route === null || route.action !== 'ws') {
+      rejectUpgrade(socket, 404, 'not_found', 'Not found.');
+      return;
+    }
+    if ((req.method ?? 'GET') !== 'GET') {
+      rejectUpgrade(socket, 405, 'method_not_allowed', 'Method not allowed for this route.');
+      return;
+    }
+    memory.connect(route.roomId, req, socket, head);
+  });
+
+  server.on('close', () => memory.dispose());
+  return server;
 }
 
 const isMain = process.argv[1] !== undefined

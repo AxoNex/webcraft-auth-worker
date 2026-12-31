@@ -1,8 +1,11 @@
 // WebCraft authentication proxy - Cloudflare Worker entry point.
 //
 // A fixed-destination relay for browser credentials that the Microsoft, Xbox,
-// and Mojang endpoints refuse to serve with CORS headers. There is no logging,
-// no telemetry, no storage, and no third-party runtime dependency.
+// and Mojang endpoints refuse to serve with CORS headers, plus signaling-only
+// HTTP/WebSocket routes for temporary P2P LAN rooms (one Durable Object per
+// room). The auth proxy does no logging, telemetry, or storage; the P2P room
+// object stores only room hashes and bounded signaling metadata as described
+// in src/room-do.js. No third-party runtime dependency.
 
 import {
   FORWARDED_REQUEST_HEADERS,
@@ -11,110 +14,32 @@ import {
   resolveMaxBodyBytes,
   resolveTimeoutMs,
 } from './policy.js';
+import {
+  baseHeaders,
+  cancelReadable,
+  declaredLengthExceeds,
+  errorResponse,
+  jsonResponse,
+  methodNotAllowed,
+  readStreamBytes,
+} from './http.js';
+import {
+  P2P_LIMITS,
+  P2P_VERSION,
+  isPlainObject,
+  matchP2PRoute,
+  randomToken,
+  sha256Hex,
+} from './room.js';
+
+export { P2PRoom } from './room-do.js';
 
 const ALLOWED_REQUEST_HEADER_SET = new Set(FORWARDED_REQUEST_HEADERS);
 const ALLOWED_REQUEST_HEADER_LIST = 'Accept, Authorization, Content-Type, X-XBL-Contract-Version';
-const ERROR_CONTENT_TYPE = 'application/json; charset=utf-8';
 const PREFLIGHT_MAX_AGE_SECONDS = '600';
 
-/**
- * Headers common to every Worker-generated response.
- * `origin` is the exact, already-validated Origin value to echo, or null when
- * the response must not carry CORS permission (including disallowed origins).
- */
-function baseHeaders(origin) {
-  const headers = new Headers();
-  headers.set('Cache-Control', 'no-store');
-  headers.set('X-Content-Type-Options', 'nosniff');
-  headers.set('Referrer-Policy', 'no-referrer');
-  headers.set('Vary', 'Origin');
-  if (origin !== null) headers.set('Access-Control-Allow-Origin', origin);
-  return headers;
-}
-
-// All messages are static. Never interpolate request data, upstream errors, or tokens.
-function errorResponse(status, code, message, origin, extraHeaders = {}) {
-  const headers = baseHeaders(origin);
-  headers.set('Content-Type', ERROR_CONTENT_TYPE);
-  for (const name of Object.keys(extraHeaders)) headers.set(name, extraHeaders[name]);
-  return new Response(JSON.stringify({ error: { code, message } }), { status, headers });
-}
-
-function methodNotAllowed(route, origin, bodyless) {
-  const allow = `OPTIONS, ${route.method}`;
-  if (bodyless) {
-    const headers = baseHeaders(origin);
-    headers.set('Allow', allow);
-    return new Response(null, { status: 405, headers });
-  }
-  return errorResponse(405, 'method_not_allowed', 'Method not allowed for this route.', origin, { Allow: allow });
-}
-
-async function cancelReadable(stream) {
-  if (!stream || typeof stream.cancel !== 'function') return;
-  try {
-    await stream.cancel();
-  } catch {
-    // best effort only
-  }
-}
-
-/**
- * Read a byte stream into memory, enforcing an optional byte cap.
- * limit === 0 means unlimited. On overflow the reader is cancelled immediately.
- */
-async function readStreamBytes(stream, limit) {
-  if (stream === null || stream === undefined) {
-    return { ok: true, bytes: new Uint8Array(0) };
-  }
-  const reader = stream.getReader();
-  const chunks = [];
-  let total = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!(value instanceof Uint8Array)) {
-        try {
-          await reader.cancel();
-        } catch {
-          // best effort only
-        }
-        return { ok: false, reason: 'read_error' };
-      }
-      total += value.byteLength;
-      if (limit > 0 && total > limit) {
-        try {
-          await reader.cancel();
-        } catch {
-          // best effort only
-        }
-        return { ok: false, reason: 'too_large' };
-      }
-      chunks.push(value);
-    }
-  } catch {
-    return { ok: false, reason: 'read_error' };
-  }
-  const bytes = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    bytes.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return { ok: true, bytes };
-}
-
-function declaredLengthExceeds(headers, limit) {
-  if (limit <= 0) return false;
-  const raw = headers.get('content-length');
-  if (raw === null) return false;
-  const value = Number(raw.trim());
-  return Number.isFinite(value) && value > limit;
-}
-
-function handlePreflight(request, route, origin) {
-  const allow = `OPTIONS, ${route.method}`;
+function handlePreflight(request, method, origin) {
+  const allow = `OPTIONS, ${method}`;
 
   // No Origin header: not a browser CORS preflight. Reply without CORS headers.
   if (origin === null) {
@@ -124,7 +49,7 @@ function handlePreflight(request, route, origin) {
   }
 
   const requestedMethod = request.headers.get('Access-Control-Request-Method');
-  if (requestedMethod !== null && requestedMethod !== route.method) {
+  if (requestedMethod !== null && requestedMethod !== method) {
     return errorResponse(405, 'method_not_allowed', 'Method not allowed for this route.', origin, { Allow: allow });
   }
 
@@ -141,10 +66,163 @@ function handlePreflight(request, route, origin) {
 
   const headers = baseHeaders(origin);
   headers.set('Allow', allow);
-  headers.set('Access-Control-Allow-Methods', route.method);
+  headers.set('Access-Control-Allow-Methods', method);
   headers.set('Access-Control-Allow-Headers', ALLOWED_REQUEST_HEADER_LIST);
   headers.set('Access-Control-Max-Age', PREFLIGHT_MAX_AGE_SECONDS);
   return new Response(null, { status: 204, headers });
+}
+
+async function readP2PJsonBody(request) {
+  if (declaredLengthExceeds(request.headers, P2P_LIMITS.maxHttpBodyBytes)) {
+    await cancelReadable(request.body);
+    return { ok: false, status: 413, code: 'payload_too_large', message: 'Request body is too large.' };
+  }
+  const read = await readStreamBytes(request.body, P2P_LIMITS.maxHttpBodyBytes);
+  if (!read.ok) {
+    if (read.reason === 'too_large') {
+      return { ok: false, status: 413, code: 'payload_too_large', message: 'Request body is too large.' };
+    }
+    return { ok: false, status: 400, code: 'invalid_request', message: 'Request body could not be read.' };
+  }
+  if (read.bytes.byteLength === 0) return { ok: true, value: undefined };
+  let text;
+  try {
+    text = new TextDecoder('utf-8', { fatal: true }).decode(read.bytes);
+  } catch {
+    return { ok: false, status: 400, code: 'invalid_request', message: 'Request body must be UTF-8 JSON.' };
+  }
+  let value;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    return { ok: false, status: 400, code: 'invalid_request', message: 'Request body must be valid JSON.' };
+  }
+  return { ok: true, value };
+}
+
+/** Re-wrap a room-object JSON response with this Worker's CORS headers. */
+function relayRoomResponse(upstream, corsOrigin) {
+  if (upstream.status === 101) return upstream;
+  const headers = baseHeaders(corsOrigin);
+  const contentType = upstream.headers.get('content-type');
+  if (contentType !== null) headers.set('Content-Type', contentType);
+  const retryAfter = upstream.headers.get('retry-after');
+  if (retryAfter !== null) headers.set('Retry-After', retryAfter);
+  return new Response(upstream.body, { status: upstream.status, headers });
+}
+
+async function handleP2PCreate(request, stub, roomId, corsOrigin) {
+  const read = await readP2PJsonBody(request);
+  if (!read.ok) return errorResponse(read.status, read.code, read.message, corsOrigin);
+  if (read.value !== undefined) {
+    if (!isPlainObject(read.value)) {
+      return errorResponse(400, 'invalid_request', 'Request body must be a JSON object.', corsOrigin);
+    }
+    if (read.value.version !== undefined && read.value.version !== 1) {
+      return errorResponse(400, 'unsupported_version', 'Unsupported protocol version.', corsOrigin);
+    }
+  }
+  const inviteCode = randomToken(20);
+  const memberToken = randomToken(32);
+  const [inviteHash, hostTokenHash] = await Promise.all([sha256Hex(inviteCode), sha256Hex(memberToken)]);
+  let upstream;
+  try {
+    upstream = await stub.fetch('https://room.internal/internal/create', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ roomId, inviteHash, hostTokenHash }),
+    });
+  } catch {
+    return errorResponse(503, 'p2p_unavailable', 'P2P signaling is unavailable.', corsOrigin);
+  }
+  if (upstream.status !== 200) {
+    await cancelReadable(upstream.body);
+    return errorResponse(503, 'p2p_unavailable', 'P2P signaling is unavailable.', corsOrigin);
+  }
+  let created;
+  try {
+    created = await upstream.json();
+  } catch {
+    return errorResponse(502, 'p2p_bad_response', 'P2P signaling returned an unexpected response.', corsOrigin);
+  }
+  if (created === null || typeof created !== 'object'
+    || !Number.isFinite(created.inviteExpiresAt) || !Number.isFinite(created.expiresAt) || !Number.isFinite(created.serverNow)) {
+    return errorResponse(502, 'p2p_bad_response', 'P2P signaling returned an unexpected response.', corsOrigin);
+  }
+  return jsonResponse(201, {
+    version: P2P_VERSION,
+    roomId,
+    inviteCode,
+    memberToken,
+    role: 'host',
+    inviteExpiresAt: created.inviteExpiresAt,
+    expiresAt: created.expiresAt,
+    serverNow: created.serverNow,
+  }, corsOrigin);
+}
+
+async function handleP2PJoin(request, stub, roomId, corsOrigin) {
+  const read = await readP2PJsonBody(request);
+  if (!read.ok) return errorResponse(read.status, read.code, read.message, corsOrigin);
+  const payload = read.value;
+  if (!isPlainObject(payload) || typeof payload.inviteCode !== 'string') {
+    return errorResponse(400, 'invalid_request', 'Request body must include an inviteCode string.', corsOrigin);
+  }
+  // The guest token is always generated server-side; anything the client sends
+  // under a token-like field is ignored.
+  const guestToken = randomToken(32);
+  const upstream = await stub.fetch(`https://room.internal/v1/p2p/rooms/${roomId}/join`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ inviteCode: payload.inviteCode, guestToken }),
+  });
+  return relayRoomResponse(upstream, corsOrigin);
+}
+
+async function handleP2PCancel(request, stub, roomId, corsOrigin) {
+  const forwardHeaders = { 'content-type': 'application/json' };
+  const authorization = request.headers.get('Authorization');
+  if (authorization !== null) forwardHeaders.authorization = authorization;
+  const upstream = await stub.fetch(`https://room.internal/v1/p2p/rooms/${roomId}/cancel`, {
+    method: 'POST',
+    headers: forwardHeaders,
+  });
+  return relayRoomResponse(upstream, corsOrigin);
+}
+
+async function handleP2PWs(request, stub, roomId, corsOrigin) {
+  if (request.headers.get('Upgrade') === null) {
+    return errorResponse(426, 'upgrade_required', 'This endpoint requires a WebSocket upgrade.', corsOrigin);
+  }
+  const forwardHeaders = new Headers();
+  for (const name of ['Upgrade', 'Connection', 'Sec-WebSocket-Key', 'Sec-WebSocket-Version', 'Origin']) {
+    const value = request.headers.get(name);
+    if (value !== null) forwardHeaders.set(name, value);
+  }
+  const upstream = await stub.fetch(`https://room.internal/v1/p2p/rooms/${roomId}/ws`, {
+    method: 'GET',
+    headers: forwardHeaders,
+  });
+  if (upstream.status === 101) return upstream;
+  return relayRoomResponse(upstream, corsOrigin);
+}
+
+async function handleP2P(request, env, p2p, corsOrigin) {
+  const binding = env?.P2P_ROOMS;
+  if (!binding || typeof binding.get !== 'function' || typeof binding.idFromName !== 'function') {
+    return errorResponse(503, 'p2p_not_configured', 'P2P signaling is not configured.', corsOrigin);
+  }
+  if (p2p.action === 'create') {
+    // The Durable Object id must be derived from the same roomId that is
+    // returned to the client, so pick it before addressing the object.
+    const roomId = randomToken(16);
+    const stub = binding.get(binding.idFromName(roomId));
+    return handleP2PCreate(request, stub, roomId, corsOrigin);
+  }
+  const stub = binding.get(binding.idFromName(p2p.roomId));
+  if (p2p.action === 'join') return handleP2PJoin(request, stub, p2p.roomId, corsOrigin);
+  if (p2p.action === 'cancel') return handleP2PCancel(request, stub, p2p.roomId, corsOrigin);
+  return handleP2PWs(request, stub, p2p.roomId, corsOrigin);
 }
 
 async function handleRequest(request, env) {
@@ -171,21 +249,29 @@ async function handleRequest(request, env) {
       return errorResponse(404, 'not_found', 'Not found.', corsOrigin);
     }
 
+    // Existing auth proxy routes keep their exact behavior; P2P routes are
+    // matched only when the auth route table has no match.
     const route = matchRoute(url.pathname);
-    if (route === null) {
+    const p2p = route === null ? matchP2PRoute(url.pathname) : null;
+    if (route === null && p2p === null) {
       return errorResponse(404, 'not_found', 'Not found.', corsOrigin);
     }
+    const matched = route !== null ? route : p2p;
 
     if (requestOrigin !== null && !originAllowed) {
       return errorResponse(403, 'origin_not_allowed', 'Origin is not allowed.', null);
     }
 
     if (request.method === 'OPTIONS') {
-      return handlePreflight(request, route, corsOrigin);
+      return handlePreflight(request, matched.method, corsOrigin);
     }
 
-    if (request.method !== route.method) {
-      return methodNotAllowed(route, corsOrigin, request.method === 'HEAD');
+    if (request.method !== matched.method) {
+      return methodNotAllowed(matched.method, corsOrigin, request.method === 'HEAD');
+    }
+
+    if (p2p !== null) {
+      return await handleP2P(request, env, p2p, corsOrigin);
     }
 
     const timeoutMs = resolveTimeoutMs(env?.UPSTREAM_TIMEOUT_MS);

@@ -12,13 +12,22 @@ primary_region = "sin"
   PORT = "8080"
   UPSTREAM_TIMEOUT_MS = "12000"
   MAX_BODY_BYTES = "16384"
+  # P2P rooms are held in process memory (single instance only; no Redis).
+  # Defaults shown; all are clamped as documented in README.md.
+  P2P_INVITE_TTL_MS = "120000"
+  P2P_SESSION_TTL_MS = "90000"
+  P2P_RECONNECT_GRACE_MS = "10000"
 
 [http_service]
   internal_port = 8080
   force_https = true
-  auto_stop_machines = "stop"
+  # In-memory rooms disappear when the process stops, so keep one machine warm
+  # and never scale beyond one instance. Use Cloudflare Durable Objects for a
+  # multi-instance deployment.
+  auto_stop_machines = "off"
   auto_start_machines = true
-  min_machines_running = 0
+  min_machines_running = 1
+  max_machines_running = 1
   processes = ["app"]
 
 [[vm]]

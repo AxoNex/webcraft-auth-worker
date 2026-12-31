@@ -21,7 +21,28 @@ UPSTREAM_TIMEOUT_MS = "12000"
 # "0" disables the cap (unbounded in-memory buffering; not recommended).
 MAX_BODY_BYTES = "16384"
 
+# Optional. P2P signaling room timers (milliseconds). Invalid values fall back
+# to the defaults; values are clamped as documented in README.md.
+#   P2P_INVITE_TTL_MS        default 120000 (invite lifetime while waiting)
+#   P2P_SESSION_TTL_MS       default 90000  (session lifetime once a guest joins)
+#   P2P_RECONNECT_GRACE_MS   default 10000  (0..60000; 0 ends the room on socket loss)
+#   P2P_TOMBSTONE_TTL_MS     default 300000 (closed-room state kept for idempotent retries)
+P2P_INVITE_TTL_MS = "120000"
+P2P_SESSION_TTL_MS = "90000"
+P2P_RECONNECT_GRACE_MS = "10000"
+
+# One Durable Object per room. The DO stores only hashed credentials and
+# bounded signaling metadata (see src/room-do.js and README.md).
+[[durable_objects.bindings]]
+name = "P2P_ROOMS"
+class_name = "P2PRoom"
+
+# SQLite-backed Durable Object class. Apply this migration once per Worker.
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["P2PRoom"]
+
 # The proxy itself writes no logs. Keep Workers Logs / trace collection off:
-# requests carry bearer tokens and OAuth payloads.
+# requests carry bearer tokens, OAuth payloads, room credentials, and SDP.
 [observability]
 enabled = false
