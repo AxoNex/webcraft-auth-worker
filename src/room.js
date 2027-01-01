@@ -71,7 +71,12 @@ export function resolveP2PConfig(env) {
 export const P2P_AUTH_TIMEOUT_MS = 5_000;
 
 const UTF8 = new TextEncoder();
-const ROOM_ID_PATTERN = /^[A-Za-z0-9_-]{16,64}$/;
+const ROOM_ID_PATTERN = /^[A-Za-z0-9_-]{6,64}$/;
+export const ROOM_CODE_ALPHABET = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+export const ROOM_CODE_LENGTH = 10;
+const ROOM_ROUTE_PREFIX = 'w';
+const ROOM_ROUTE_PART_LENGTH = 5;
+const ROOM_CODE_RE = /^[0-9A-Z]{10}$/;
 
 export function byteLength(value) {
   return UTF8.encode(value).byteLength;
@@ -125,6 +130,34 @@ export function matchP2PRoute(pathname) {
     if (parts[5] === 'ws') return { action: 'ws', method: 'GET', roomId };
   }
   return null;
+}
+
+/**
+ * A room code is ten uppercase base-36 characters. Its first five characters
+ * select the Durable Object / room route; only the full code is the invite
+ * credential and only its SHA-256 hash is stored. The literal prefix keeps
+ * room ids inside the same URL-safe shape as member tokens without putting
+ * the whole invite in a URL.
+ */
+export function roomIdForInviteCode(inviteCode) {
+  if (typeof inviteCode !== 'string' || !ROOM_CODE_RE.test(inviteCode)) return null;
+  return ROOM_ROUTE_PREFIX + inviteCode.slice(0, ROOM_ROUTE_PART_LENGTH);
+}
+
+export function randomInviteCode() {
+  // 252 = 36 * 7; rejecting bytes >= 252 removes modulo bias without bias
+  // toward any alphanumeric character. Always produce exactly ten characters.
+  let code = '';
+  while (code.length < ROOM_CODE_LENGTH) {
+    const bytes = new Uint8Array(ROOM_CODE_LENGTH);
+    crypto.getRandomValues(bytes);
+    for (const byte of bytes) {
+      if (byte >= 252) continue;
+      code += ROOM_CODE_ALPHABET[byte % ROOM_CODE_ALPHABET.length];
+      if (code.length === ROOM_CODE_LENGTH) break;
+    }
+  }
+  return code;
 }
 
 export function randomToken(byteCount) {

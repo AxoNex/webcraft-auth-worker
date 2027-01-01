@@ -239,14 +239,15 @@ const opened = [];
   const created = await createdRes.json();
   assert.equal(created.version, 1);
   assert.equal(created.role, 'host');
-  assert.match(created.roomId, /^[A-Za-z0-9_-]{22}$/);
-  assert.match(created.inviteCode, /^[A-Za-z0-9_-]{27}$/);
+  assert.match(created.roomId, /^w[0-9A-Z]{5}$/);
+  assert.match(created.inviteCode, /^[0-9A-Z]{10}$/);
+  assert.equal(created.roomId, `w${created.inviteCode.slice(0, 5)}`);
   assert.match(created.memberToken, /^[A-Za-z0-9_-]{43}$/);
   assert.equal(created.expiresAt, created.inviteExpiresAt);
   assert.ok(created.inviteExpiresAt > created.serverNow);
 
   const roomUrl = `${p2pRoomsUrl}/${created.roomId}`;
-  const wrongInvite = await checkP2P('P2P join with wrong invite', `${roomUrl}/join`, p2pJsonBody({ inviteCode: 'x'.repeat(27) }, { Origin: allowed }));
+  const wrongInvite = await checkP2P('P2P join with wrong invite', `${roomUrl}/join`, p2pJsonBody({ inviteCode: 'X'.repeat(10) }, { Origin: allowed }));
   assert.equal(wrongInvite.status, 403);
   assert.equal(wrongInvite.headers.get('access-control-allow-origin'), allowed);
   assert.deepEqual(await wrongInvite.json(), { error: { code: 'invite_invalid', message: 'Invite is not available.' } });

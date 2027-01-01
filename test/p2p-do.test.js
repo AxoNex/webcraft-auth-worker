@@ -892,8 +892,9 @@ test('fake DO + Worker: create/join return raw tokens only in responses; DO stor
   const created = await createRes.json();
   assert.equal(created.version, 1);
   assert.equal(created.role, 'host');
-  assert.match(created.roomId, /^[A-Za-z0-9_-]{22}$/);
-  assert.match(created.inviteCode, /^[A-Za-z0-9_-]{27}$/);
+  assert.match(created.roomId, /^w[0-9A-Z]{5}$/);
+  assert.match(created.inviteCode, /^[0-9A-Z]{10}$/);
+  assert.equal(created.roomId, `w${created.inviteCode.slice(0, 5)}`);
   assert.match(created.memberToken, /^[A-Za-z0-9_-]{43}$/);
   assert.equal(created.expiresAt, created.inviteExpiresAt);
   assert.ok(created.inviteExpiresAt - created.serverNow === 1000);

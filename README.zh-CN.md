@@ -201,8 +201,8 @@ ALLOWED_ORIGINS = "https://webcraft.example.com"
 
 ### 房间格式
 
-- `roomId`：由 `POST /v1/p2p/rooms` 返回的随机 22 字符 base64url 房间标识，出现在 HTTP/WebSocket 的 URL 路径中；它用于定位房间，本身不当作秘密，也不会出现在日志里。
-- `inviteCode`：创建响应返回的随机 27 字符 base64url 邀请码（高熵、单次使用、默认 120 秒有效）。**加入时通过 JSON 请求体承载**：`POST /v1/p2p/rooms/{roomId}/join`，体为 `{ "inviteCode": "<创建响应中的 inviteCode>" }`。邀请码不放在 URL、头或 WebSocket 中。
+- `inviteCode`：创建响应返回的随机 **10 位大写字母/数字邀请码**（字符集 `0-9A-Z`，单次使用、默认 120 秒有效）。它是玩家在 WebCraft 中复制的完整房间码。**加入时通过 JSON 请求体承载**：`POST /v1/p2p/rooms/{roomId}/join`，体为 `{ "inviteCode": "<创建响应中的 inviteCode>" }`。完整邀请码不放在 URL、头或 WebSocket 中。
+- `roomId`：创建响应返回的 `w` 加邀请码前 5 位（共 6 字符，路由接受 `[A-Za-z0-9_-]{6,64}`），出现在 HTTP/WebSocket 的 URL 路径中。它只用于把请求路由到房间，本身不作为秘密，也不出现在日志里。由于 URL 会暴露前 5 位，真正的邀请秘密是后 5 位（约 25.8 bit）；整个 10 位码空间约 51.7 bit，因此短码只适合作为一次性、短时有效的房间凭据，不能当作长期密码或高熵 token。
 - `memberToken`：创建（host）或加入（guest）响应返回的随机 43 字符 base64url 成员 token。之后放入 `Authorization: Bearer <memberToken>`（HTTP）或 WebSocket 首帧 `{ "type":"auth", "memberToken":"..." }`。
 - 服务端只存邀请码与成员 token 的 SHA-256 哈希；邀请码在成功使用后立即失效。处理成功后 guest 加入时，会话到期时间延长为加入时间 + `P2P_SESSION_TTL_MS`，host 保持等待。
 
@@ -268,7 +268,7 @@ ALLOWED_ORIGINS = "https://webcraft.example.com"
 | `P2P_RECONNECT_GRACE_MS` | `10000` | 0 .. 60 秒 | 断开后的重连宽限 |
 | `P2P_TOMBSTONE_TTL_MS` | `300000` | 100 ms .. 1 小时 | 终态房间保留（供幂等查询/重连）后清理的时长 |
 
-硬上限（`src/room.js` 的 `P2P_LIMITS`）：WebSocket 单帧 48 KiB、SDP 32 KiB、candidate 4 KiB、strategy 128 字节、nat 8 KiB、reason 256 字节、candidateType 64 字节、`sdpMid`/`usernameFragment` 256 字节、token 512 字节、邀请码 256 字节、HTTP 请求体 4 KiB、轮次 1..1,000,000；每 10 秒最多 300 条客户端消息，超出报 `rate_limited`；5 秒内未认证即 `auth_timeout`；邀请/聊天帧超限直接报错而不缓冲。
+硬上限（`src/room.js` 的 `P2P_LIMITS`）：WebSocket 单帧 48 KiB、SDP 32 KiB、candidate 4 KiB、strategy 128 字节、nat 8 KiB、reason 256 字节、candidateType 64 字节、`sdpMid`/`usernameFragment` 256 字节、token 512 字节、邀请码最多 256 字节（新房间格式固定为 10 位 `0-9A-Z`，仍拒绝超限输入）、HTTP 请求体 4 KiB、轮次 1..1,000,000；每 10 秒最多 300 条客户端消息，超出报 `rate_limited`；5 秒内未认证即 `auth_timeout`；邀请/聊天帧超限直接报错而不缓冲。
 
 ### 存储与清理
 
@@ -439,8 +439,8 @@ P2P 新增测试覆盖：房间创建/加入/认证、`inviteCode` 单次使用�
 
 已在本地验证：
 
-- Node 内置测试套件全部通过（92 项）：50 项既有认证测试（43 项针对模拟 `fetch` 的 Worker/policy 测试，7 项回环套接字上的 Fly.io 适配器集成测试）、22 项房间状态机单元测试、11 项使用伪 Durable Object state/storage/socket API 的 `P2PRoom` 适配器测试、9 项经 `src/fly.js` 的真实 HTTP + WebSocket 回环集成测试（不访问外网）；`npm run check` 语法检查通过；
-- `scripts/workerd-smoke.mjs`（认证检查 + 新增 P2P 信令检查：创建、错误/复用邀请码被拒、host+guest WebSocket 认证、offer/answer/candidate/`connected`、`room-closed`、HTTP cancel 回退）在回环地址对 `node src/fly.js`（`ALLOWED_ORIGINS=https://example.com`、默认 P2P 计时器）通过全部 16 项检查；
+- Node 内置测试套件全部通过（93 项）：50 项既有认证测试（43 项针对模拟 `fetch` 的 Worker/policy 测试，7 项回环套接字上的 Fly.io 适配器集成测试）、23 项房间状态机单元测试、11 项使用伪 Durable Object state/storage/socket API 的 `P2PRoom` 适配器测试、9 项经 `src/fly.js` 的真实 HTTP + WebSocket 回环集成测试（不访问外网）；`npm run check` 语法检查通过；
+- `scripts/workerd-smoke.mjs`（认证检查 + P2P 信令检查：创建、10 位短码与路由前缀一致性、错误/复用邀请码被拒、host+guest WebSocket 认证、offer/answer/candidate/`connected`、`room-closed`、HTTP cancel 回退）在回环地址对 `node src/fly.js`（`ALLOWED_ORIGINS=https://example.com`、默认 P2P 计时器）通过全部 16 项检查；
 - `src/fly.js` 在同一端口处理 WebSocket 升级；Node 集成测试实际走通双客户端流程（candidate FIFO、`connected` 先到先得、重连宽限 `peer-offline`/`peer-online`/`peer-left`、邀请到期与会话到期通知）；
 - 认证部分早期交付（P2P 改造之前）曾在 Wrangler `4.169.1`/真实本地 `workerd` 上通过 `npm run test:workerd` 及 `WORKERD_LIVE=1` 全部八路由非账户探针，并做过 `wrangler deploy --dry-run`；这些是历史记录，本次 P2P 改动后**未**在真实 workerd 上重跑。
 

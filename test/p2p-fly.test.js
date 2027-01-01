@@ -221,8 +221,9 @@ test('HTTP surface: CORS allowlist, preflight, validation, not-configured and me
     const body = await created.json();
     assert.equal(body.version, 1);
     assert.equal(body.role, 'host');
-    assert.match(body.roomId, /^[A-Za-z0-9_-]{16,64}$/);
-    assert.ok(body.inviteCode.length >= 26);
+    assert.match(body.roomId, /^w[0-9A-Z]{5}$/);
+    assert.match(body.inviteCode, /^[0-9A-Z]{10}$/);
+    assert.equal(body.roomId, `w${body.inviteCode.slice(0, 5)}`);
     assert.ok(body.memberToken.length >= 42);
     assert.equal(body.expiresAt, body.inviteExpiresAt);
     assert.equal(typeof body.serverNow, 'number');

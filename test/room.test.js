@@ -13,6 +13,10 @@ import {
   parseBearerToken,
   constantTimeEqual,
   randomToken,
+  randomInviteCode,
+  roomIdForInviteCode,
+  ROOM_CODE_ALPHABET,
+  ROOM_CODE_LENGTH,
   byteLength,
 } from '../src/room.js';
 
@@ -78,6 +82,7 @@ test('matchP2PRoute matches only the exact signaling routes', () => {
   assert.deepEqual(matchP2PRoute('/v1/p2p/rooms/abcdefghijklmnop/ws'), { action: 'ws', method: 'GET', roomId: 'abcdefghijklmnop' });
   for (const path of [
     '/v1/p2p/rooms/',
+    '/v1/p2p/rooms/abcde/join',
     '/v1/p2p/rooms/short/join',
     '/v1/p2p/rooms/abcdefghijklmnop/join/',
     '/v1/p2p/rooms/abcdefghijklmnop/unknown',
@@ -107,6 +112,22 @@ test('token helpers: random tokens, constant-time compare, bearer parsing', asyn
   assert.equal(parseBearerToken('Basic abc'), null);
   assert.equal(parseBearerToken('Bearer'), null);
   assert.equal(parseBearerToken(undefined), null);
+});
+
+test('room invite codes are ten unambiguous characters with a derived route id', () => {
+  assert.equal(ROOM_CODE_LENGTH, 10);
+  assert.equal(ROOM_CODE_ALPHABET, '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ');
+  const codes = Array.from({ length: 64 }, () => randomInviteCode());
+  for (const code of codes) {
+    assert.match(code, /^[0-9A-Z]{10}$/);
+    assert.equal(roomIdForInviteCode(code), `w${code.slice(0, 5)}`);
+    assert.match(roomIdForInviteCode(code), /^[A-Za-z0-9_-]{6,64}$/);
+  }
+  assert.ok(new Set(codes).size > 60, 'random room codes should not repeat');
+  for (const invalid of [null, undefined, '', 'short', 'ABCDEFGHI', 'ABCDEFGHIJK',
+    'abcdefghij', 'ABCDE-FGHI', 'ABCDE_FGHI', 1234567890]) {
+    assert.equal(roomIdForInviteCode(invalid), null, String(invalid));
+  }
 });
 
 test('createRoomRecord stores only hashes and starts waiting with invite expiry', async () => {

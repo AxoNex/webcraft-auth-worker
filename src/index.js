@@ -28,7 +28,9 @@ import {
   P2P_VERSION,
   isPlainObject,
   matchP2PRoute,
+  randomInviteCode,
   randomToken,
+  roomIdForInviteCode,
   sha256Hex,
 } from './room.js';
 
@@ -111,7 +113,7 @@ function relayRoomResponse(upstream, corsOrigin) {
   return new Response(upstream.body, { status: upstream.status, headers });
 }
 
-async function handleP2PCreate(request, stub, roomId, corsOrigin) {
+async function handleP2PCreate(request, stub, roomId, corsOrigin, inviteCode) {
   const read = await readP2PJsonBody(request);
   if (!read.ok) return errorResponse(read.status, read.code, read.message, corsOrigin);
   if (read.value !== undefined) {
@@ -122,7 +124,6 @@ async function handleP2PCreate(request, stub, roomId, corsOrigin) {
       return errorResponse(400, 'unsupported_version', 'Unsupported protocol version.', corsOrigin);
     }
   }
-  const inviteCode = randomToken(20);
   const memberToken = randomToken(32);
   const [inviteHash, hostTokenHash] = await Promise.all([sha256Hex(inviteCode), sha256Hex(memberToken)]);
   let upstream;
@@ -214,10 +215,12 @@ async function handleP2P(request, env, p2p, corsOrigin) {
   }
   if (p2p.action === 'create') {
     // The Durable Object id must be derived from the same roomId that is
-    // returned to the client, so pick it before addressing the object.
-    const roomId = randomToken(16);
+    // returned to the client. The ten-character invite is the only code the
+    // player sees; only its first five characters select the room route.
+    const inviteCode = randomInviteCode();
+    const roomId = roomIdForInviteCode(inviteCode);
     const stub = binding.get(binding.idFromName(roomId));
-    return handleP2PCreate(request, stub, roomId, corsOrigin);
+    return handleP2PCreate(request, stub, roomId, corsOrigin, inviteCode);
   }
   const stub = binding.get(binding.idFromName(p2p.roomId));
   if (p2p.action === 'join') return handleP2PJoin(request, stub, p2p.roomId, corsOrigin);
